@@ -858,7 +858,8 @@ def audio_variant(path):
     # 효과음 없음이 우선. 같으면 가공 없음 > 미표기 > 가공 있음
     score = (4 if flags["se"] is False else 0) + (
         2 if flags["processing"] is False else 1 if flags["processing"] is None else 0)
-    loose = (dirs[0], title, ext) if climbed > 0 and len(dirs) == 1 else None
+    # 표시 없는 옆 폴더(通常·본편 등)와 맞춰 볼 때 쓴다. 버전 폴더가 '음성/SE없음' 처럼 한 단계 안에 있어도 된다
+    loose = ("/".join(dirs), title, ext) if climbed > 0 and dirs else None
     return {"path": path, "key": ("/".join(dirs), title, ext), "loose": loose, "flags": flags, "score": score}
 
 
@@ -873,9 +874,9 @@ def pair_variants(paths):
     for entry in entries:
         if not entry["loose"] or len(groups[entry["key"]]) > 1:
             continue
-        root, title, ext = entry["loose"]
+        parent, title, ext = entry["loose"]
         found = [g for k, g in groups.items()
-                 if k != entry["key"] and k[0].split("/")[0] == root and k[1] == title and k[2] == ext]
+                 if k != entry["key"] and (k[0] + "/").startswith(parent + "/") and k[1] == title and k[2] == ext]
         if len(found) == 1:
             groups[entry["key"]].remove(entry)
             found[0].append(entry)
