@@ -901,7 +901,12 @@ MAX_FILE_NAME = 80
 MAX_PATH_LENGTH = 250
 FOREIGN = re.compile(r"[ぁ-ゖァ-ヺ一-鿿]")   # 가운뎃점(・)과 장음(ー)은 한국어 제목에도 쓰이므로 뺀다
 RJ_CODE = re.compile(r"RJ\d{6,8}", re.IGNORECASE)
-AFFIX = r"\s♥❤★☆♪♬◆◇■□●○◎・:：\-–—_~|."
+# 브라우저·다운로더가 받는 동안 두는 임시 파일. 크롬이 웹페이지에서 폴더로 바로 받을 때는 .crswap 을 만들고,
+# 다 받은 순간 원래 이름으로 옮긴다. 통째로 받은 뒤 한 번에 쓰는 사이트는 그동안 0바이트로 그대로라
+# 폴더가 1분째 안 바뀐 것처럼 보이므로, 이런 파일이 남아 있으면 아직 받는 중으로 본다
+PARTIAL_EXTS = (".crswap", ".crdownload", ".part", ".partial", ".download", ".aria2", ".!qb")
+PARTIAL_STALE_SECONDS = 3 * 3600   # 이보다 오래 손대지 않은 임시 파일은 끊긴 다운로드의 찌꺼기로 본다
+AFFIX =r"\s♥❤★☆♪♬◆◇■□●○◎・:：\-–—_~|."
 NAME_PREFIX = (
     re.compile(rf"^[{AFFIX}]+"),
     re.compile(rf"^[\[(#]?\s*(?:EP|Episode)?\s*\d+(?:\s*[-._~]\s*\d+)*\s*[)\]]?(?=[{AFFIX})\]]|$)", re.IGNORECASE),
@@ -1154,6 +1159,26 @@ def rename_map():
     return {"files": follow_renames(files), "works": follow_renames(works)}
 
 
+def rename_failure(e):
+    """이름 바꾸기 실패의 까닭. 파일이 없어졌는데 '사용 중' 이라고 하면 엉뚱한 곳을 찾게 된다"""
+    return "도중에 파일이 없어져" if isinstance(e, FileNotFoundError) else "사용 중이라"
+
+
+def downloading(folder):
+    """아직 받는 중인 임시 파일이 있는지. 오래 방치된 찌꺼기는 세지 않는다"""
+    now = time.time()
+    for cur, _, names in os.walk(folder):
+        for name in names:
+            if not name.lower().endswith(PARTIAL_EXTS):
+                continue
+            try:
+                if now - (Path(cur) / name).stat().st_mtime < PARTIAL_STALE_SECONDS:
+                    return True
+            except OSError:
+                return True   # 막 사라졌다 — 방금까지 받고 있었다
+    return False
+
+
 def rename_work(folder, root):
     """작품 안의 모든 파일·폴더 이름을 한글로 바꾼다. (옛 경로 → 새 경로, 문제 목록) 을 돌려준다."""
     rel = lambda p: Path(p).relative_to(root).as_posix()
@@ -1161,6 +1186,8 @@ def rename_work(folder, root):
     for cur, subdirs, names in os.walk(folder):
         dirs += [Path(cur) / d for d in subdirs if FOREIGN.search(d)]
         for name in names:
+            if name.lower().endswith(PARTIAL_EXTS):
+                continue   # 받는 중인 임시 파일은 곧 사라지거나 원래 이름으로 바뀐다
             all_files.append(Path(cur) / name)
             core, tail = split_core(name)
             if FOREIGN.search(core):
@@ -1206,7 +1233,7 @@ def rename_work(folder, root):
                 # 오디오와 자막 이름이 어긋나면 유료 재처리로 이어지므로 묶음 전체를 되돌린다
                 for s, d in reversed(finished):
                     os.rename(d, s)
-                problems.append(f"사용 중이라 이름을 바꾸지 못함: {members[0][0]} ({e.strerror})")
+                problems.append(f"{rename_failure(e)} 이름을 바꾸지 못함: {members[0][0]} ({e.strerror})")
                 continue
             for s, d in finished:
                 ops.append([rel(s), rel(d)])
@@ -1226,7 +1253,7 @@ def rename_work(folder, root):
             try:
                 os.rename(d, target)
             except OSError as e:
-                problems.append(f"사용 중이라 폴더 이름을 바꾸지 못함: {d.name} ({e.strerror})")
+                problems.append(f"{rename_failure(e)} 폴더 이름을 바꾸지 못함: {d.name} ({e.strerror})")
                 continue
             old_rel, new_rel = rel(d), rel(target)
             ops.append([old_rel, new_rel])
@@ -1254,7 +1281,7 @@ def rename_work(folder, root):
                         if v.startswith(folder.name + "/"):
                             moved[k] = name + v[len(folder.name):]
                 except OSError as e:
-                    problems.append(f"사용 중이라 작품 폴더 이름을 바꾸지 못함: {folder.name} ({e.strerror})")
+                    problems.append(f"{rename_failure(e)} 작품 폴더 이름을 바꾸지 못함: {folder.name} ({e.strerror})")
     finally:
         if ops:
             log = read_name_log()
@@ -1546,6 +1573,8 @@ def translate_names(folder, root, sig, tried, signature):
     if (not NAMES_ON or key in tried or work_key(folder.name) in log_state["skip"]
             or log_state["checked"].get(work_key(folder.name)) == list(sig)):
         return 0
+    if downloading(folder):
+        return 0   # 받는 동안 이름을 바꾸면 브라우저가 마지막에 파일을 옮기지 못한다. 다 받으면 폴더가 바뀌어 다시 온다
     tried.add(key)
     try:
         moved, problems = rename_work(folder, root)
