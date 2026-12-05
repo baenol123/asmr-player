@@ -707,7 +707,17 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
             if min(p["end"], q["end"]) - max(p["start"], q["start"]) <= -0.3:
                 return False
             na, nb = _norm_line(p["text"]), _norm_line(q["text"])
-            return len(na) <= 2 or SequenceMatcher(None, na, nb).ratio() >= 0.4
+            if not na or not nb:
+                return not na
+            # 시코시코 줄과 그 위에 겹친 대사 줄은 다른 소리다 — 한쪽만 반복 소리면 같은 말로 보지 않는다
+            if bool(re.fullmatch(r"(.{1,4}?)\1+.{0,2}", na)) != bool(re.fullmatch(r"(.{1,4}?)\1+.{0,2}", nb)):
+                return False
+            if len(na) <= 2:
+                return True
+            m = SequenceMatcher(None, na, nb)
+            same = sum(k.size for k in m.get_matching_blocks())
+            # '3マス目' 와 '三マス目、シコシコオナニーマス' 처럼 한쪽이 다른 쪽에 거의 들어 있어도 같은 말이다
+            return m.ratio() >= 0.4 or same / min(len(na), len(nb)) >= 0.6
 
         lines = [(x, 0) for x in left] + [(x, 1) for x in right]
         return sorted((x for x, ch in lines
