@@ -171,6 +171,10 @@ Output rules:
 - kind: start, goal, normal, trap, rest, stop (a forced stop: the piece must stop there even with steps left),
   special (any other special square). label: the text printed on the square in Korean (keep START, GOAL, TRAP and
   STOP in English as printed); null for a plain numbered square. Keep labels short (at most 5 Korean characters).
+  The app draws each kind in its own colour and the legend gives its name. If the map has more categories of
+  squares than these names cover (e.g. two kinds of task squares in different colours), still give every category
+  its own kind, using trap, rest and special as spare colours even when the name does not fit, so the player can
+  tell them apart. Never give two legend entries the same kind.
 - edges: every connection a piece can move along, in the forward direction. both=true when the rules allow moving
   either way on that connection. via: the grid cells a bent line passes through (where it turns), null for a straight
   connection between two tiles in the same row or column. label: text printed on the line (e.g. "ショートカット" →
