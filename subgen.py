@@ -94,6 +94,14 @@ PAUSE_ON_NETWORK_ERROR = 600
 
 EL_MAX_GAP = 0.8
 EL_MAX_DURATION = 7
+# 시코시코 보이스처럼 같은 소리가 몇 분씩 이어지는 트랙을 통째로 보내면 받아쓰기가 무너진다 — 'シコ'를
+# 수백 번 늘어놓고, 그 사이의 대사는 통째로 빠지거나 한 시각에 몰린다. 같은 소리도 1분 안팎으로 잘라
+# 보내면 대사가 제대로 잡힌다(RJ330196 에서 확인). 그래서 무너진 흔적이 보이는 구간만 잘게 다시 받아쓴다
+REPEAT_RUN = re.compile(r"(.{1,4}?)\1{14,}")   # 같은 1~4글자가 15번 넘게 잇따름
+REPAIR_PAD = 45        # 무너진 줄 앞뒤로 이만큼(초)을 함께 다시 받아쓴다 — 빠진 대사는 그 사이에 있다
+REPAIR_PIECE = 60      # 다시 받아쓸 때 한 조각 길이(초). 조용한 곳에서 자른다
+REPAIR_MIN_PIECE = 15  # 다시 받은 조각도 무너지면 반씩 잘라 이 길이까지 다시 받는다
+MAX_REPEAT_UNITS = 8   # 자막에 남길 같은 소리 반복 횟수
 EL_SENTENCE_END = re.compile(r"[.!?…。！？]\s*$")
 CJK = re.compile(r"[一-鿿㐀-䶿]")
 TIME = r"(?:\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{1,3}"
@@ -561,22 +569,138 @@ def merge_channels(left, right):
     return sorted(kept, key=lambda b: b["start"])
 
 
+def _bare(text):
+    return re.sub(r"[\s。、，,.!?！？…・ー〜~]", "", text)
+
+
+def degenerate_marks(blocks):
+    """받아쓰기가 무너진 흔적인 줄의 위치(번호). 같은 소리를 길게 늘어놓은 줄, 그리고 길이 0 에 글자만 많은
+    줄(대사가 한 시각에 몰림)이 30초 안에 둘 이상 있는 곳."""
+    crushed = [i for i, b in enumerate(blocks) if b["end"] - b["start"] < 0.05 and len(b["text"]) >= 10]
+    # 시각이 뭉개진 줄 하나는 흔하다. 몰려 있을 때만 무너진 것으로 본다
+    crushed = [i for i in crushed if sum(abs(blocks[j]["start"] - blocks[i]["start"]) < 30 for j in crushed) >= 2]
+    return sorted({i for i, b in enumerate(blocks) if REPEAT_RUN.search(_bare(b["text"]))} | set(crushed))
+
+
+def degenerate_regions(blocks, total):
+    """다시 받아쓸 구간 [(시작, 끝)]. 무너진 줄 앞뒤로, 제대로 된 대사가 나오는 곳까지 넓힌다 —
+    빠진 대사는 무너진 줄 사이의 빈 곳에 있다. 트랙 대부분이 무너졌으면 트랙 전체를 돌려준다."""
+    marks = set(degenerate_marks(blocks))
+    if not marks:
+        return []
+    # 'コシコシコ' 같은 조각은 무너진 줄의 부스러기라 제대로 된 대사로 치지 않는다
+    good = [i not in marks and not re.fullmatch(r"(.{1,4}?)\1{2,}.{0,3}", _bare(b["text"])) and bool(_bare(b["text"]))
+            for i, b in enumerate(blocks)]
+    regions = []
+    for i in sorted(marks):
+        prev = next((blocks[j]["end"] for j in range(i - 1, -1, -1) if good[j]), 0.0)
+        nxt = next((blocks[j]["start"] for j in range(i + 1, len(blocks)) if good[j]), total)
+        lo = max(0.0, min(prev, blocks[i]["start"] - REPAIR_PAD))
+        hi = min(total, max(nxt, blocks[i]["end"] + REPAIR_PAD))
+        if regions and lo <= regions[-1][1] + REPAIR_PIECE:
+            regions[-1][1] = max(regions[-1][1], hi)
+        else:
+            regions.append([lo, hi])
+    if sum(hi - lo for lo, hi in regions) >= 0.6 * total:
+        return [(0.0, total)]
+    return [tuple(r) for r in regions]
+
+
+def quiet_cuts(env, start, end, piece=REPAIR_PIECE, snap_ends=True):
+    """start~end 를 piece 초 안팎의 조각으로 나눌 경계. 말 중간을 자르지 않게 가까운 가장 조용한 곳으로 옮긴다."""
+    total = len(env) / ENVELOPE_RATE
+    smooth = np.convolve(env, np.ones(30) / 30, mode="same")   # 0.3초 평균
+    reach = min(8.0, piece / 4)
+
+    def quietest(t):
+        if t <= 0 or t >= total:
+            return min(max(t, 0.0), total)
+        lo, hi = int(max(0, t - reach) * ENVELOPE_RATE), int(min(total, t + reach) * ENVELOPE_RATE)
+        return (lo + int(np.argmin(smooth[lo:hi]))) / ENVELOPE_RATE
+
+    end = min(end, total)
+    cuts = [quietest(start) if snap_ends else start]
+    while end - cuts[-1] > piece * 1.5:
+        nxt = quietest(cuts[-1] + piece)
+        if nxt <= cuts[-1] + piece / 4:
+            nxt = cuts[-1] + piece
+        cuts.append(nxt)
+    last = quietest(end) if snap_ends else end
+    cuts.append(last if last > cuts[-1] + piece / 8 else end)
+    return cuts
+
+
+def compress_repeats(blocks):
+    """'シコシコシコ…' 처럼 같은 소리를 수백 번 늘어놓은 줄은 MAX_REPEAT_UNITS 번만 남긴다."""
+    def squash(text):
+        parts, pos = [], 0
+        for m in REPEAT_RUN.finditer(text):
+            unit, end = m.group(1), m.end()
+            k = 0   # 'シコシコ…シ' 처럼 반복 끝에 걸친 반쪽짜리 소리도 함께 줄인다
+            while k < len(unit) - 1 and end + k < len(text) and text[end + k] == unit[k]:
+                k += 1
+            parts.append(text[pos:m.start()] + unit * MAX_REPEAT_UNITS + "…")
+            pos = end + k
+        return "".join(parts) + text[pos:]
+
+    out = []
+    for b in blocks:
+        text = squash(b["text"])
+        if text.strip():
+            out.append({**b, "text": text})
+    return out
+
+
+def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
+    """무너진 구간만 1분 안팎으로 잘라 다시 받아써서 그 구간의 줄을 바꿔 끼운다."""
+    env = audio_envelope(audio) if degenerate_marks(blocks) else None
+    if env is None or not len(env):
+        return compress_repeats(blocks)
+    regions = degenerate_regions(blocks, len(env) / ENVELOPE_RATE)
+    ffmpeg = shutil.which("ffmpeg")
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    mix = [] if channel is None else ["-af", f"pan=mono|c0=c{channel}"]
+    seconds = sum(e - s for s, e in regions)
+    log(f"받아쓰기가 무너진 구간 {len(regions)}곳({seconds:.0f}초)을 1분 단위로 다시 받아씁니다: {audio.name}"
+        + ("" if channel is None else f" ({'왼쪽' if channel == 0 else '오른쪽'})"))
+
+    def piece(a, b, size):
+        clip = Path(folder) / f"fix_{channel}_{int(a * 100)}_{int(b * 100)}.mp3"
+        r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}",
+                            "-i", str(audio), "-vn", "-sn", "-dn", *mix, "-c:a", "libmp3lame", "-b:a", "128k",
+                            str(clip)], capture_output=True, creationflags=flags)
+        if r.returncode:
+            raise RuntimeError("오디오를 자르지 못했습니다: " + r.stderr.decode("utf-8", "replace")[-200:])
+        got = with_retry(lambda: transcribe_chunk(clip, a, key, keyterms))
+        # 1분 조각도 무너질 때가 있다. 그러면 반씩 더 잘라(30초, 15초) 다시 받는다
+        if size / 2 >= REPAIR_MIN_PIECE and degenerate_marks(got):
+            cuts = quiet_cuts(env, a, b, size / 2, snap_ends=False)
+            return [x for p, q in zip(cuts, cuts[1:]) for x in piece(p, q, size / 2)]
+        return got
+
+    for start, end in regions:
+        cuts = quiet_cuts(env, start, end)
+        fresh = [x for a, b in zip(cuts, cuts[1:]) for x in piece(a, b, REPAIR_PIECE)]
+        lo, hi = cuts[0], cuts[-1]
+        inside = lambda x: lo <= (x["start"] + x["end"]) / 2 < hi
+        blocks = sorted([x for x in blocks if not inside(x)] + [x for x in fresh if inside(x)], key=lambda x: x["start"])
+    return compress_repeats(blocks)
+
+
 def transcribe(audio, keyterms=(), stereo=False):
     """stereo=True 면 좌우 채널을 따로 받아써서 합친다. 화자는 채널로 정한다(왼쪽 0, 오른쪽 1)."""
     key = elevenlabs_key()
     with tempfile.TemporaryDirectory() as folder:
+        def run(channel):
+            blocks = []
+            for path, offset in extract_chunks(audio, folder, channel):
+                blocks += with_retry(lambda: transcribe_chunk(path, offset, key, keyterms))
+            return repair_degenerate(audio, folder, channel, blocks, key, keyterms)
+
         if stereo and channel_count(audio) >= 2:
-            sides = []
-            for ch in (0, 1):
-                blocks = []
-                for path, offset in extract_chunks(audio, folder, ch):
-                    blocks += with_retry(lambda: transcribe_chunk(path, offset, key, keyterms))
-                sides.append([{**b, "speaker": ch} for b in filter_hallucinations(blocks)])
+            sides = [[{**b, "speaker": ch} for b in filter_hallucinations(run(ch))] for ch in (0, 1)]
             return blocks_to_rows(merge_channels(*sides))
-        blocks = []
-        for path, offset in extract_chunks(audio, folder):
-            blocks += with_retry(lambda: transcribe_chunk(path, offset, key, keyterms))
-    return blocks_to_rows(filter_hallucinations(blocks))
+        return blocks_to_rows(filter_hallucinations(run(None)))
 
 
 # ── 번역 ─────────────────────────────────────────────────────────────
