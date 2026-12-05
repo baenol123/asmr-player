@@ -677,15 +677,16 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
     regions = degenerate_regions(blocks, len(env) / ENVELOPE_RATE)
     ffmpeg = shutil.which("ffmpeg")
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    pan = [] if channel is None else ["-af", f"pan=mono|c0=c{channel}"]
+    stereo = channel is None and channel_count(audio) >= 2
     seconds = sum(e - s for s, e in regions)
     log(f"받아쓰기가 무너진 구간 {len(regions)}곳({seconds:.0f}초)을 1분 단위로 군소리 없이 다시 받아씁니다: {audio.name}"
         + ("" if channel is None else f" ({'왼쪽' if channel == 0 else '오른쪽'})"))
 
-    def listen(a, b, ahead=REPAIR_LEAD):
+    def listen(a, b, ahead=REPAIR_LEAD, ch=channel):
         # 조각이 시코시코로 곧장 시작하면 무너지기 쉽다. 앞 몇 초를 붙여 받고 그 부분의 줄은 버린다
         lead = max(0.0, a - ahead)
-        clip = Path(folder) / f"fix_{channel}_{int(lead * 100)}_{int(b * 100)}.mp3"
+        clip = Path(folder) / f"fix_{ch}_{int(lead * 100)}_{int(b * 100)}.mp3"
+        pan = [] if ch is None else ["-af", f"pan=mono|c0=c{ch}"]
         r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{lead:.2f}", "-t", f"{b - lead:.2f}",
                             "-i", str(audio), "-vn", "-sn", "-dn", *pan, "-c:a", "libmp3lame", "-b:a", "128k",
                             str(clip)], capture_output=True, creationflags=flags)
@@ -697,6 +698,10 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
     def broken(got):
         return len(degenerate_marks(got)) + len(too_fast(got))
 
+    def speech(got):
+        """반복 소리를 뺀 글자 수 — 대사가 얼마나 잡혔나."""
+        return sum(len(re.sub(r"(.{1,4}?)\1{2,}", "", _bare(x["text"]))) for x in got)
+
     def piece(a, b, size):
         got = listen(a, b)
         if not broken(got):
@@ -706,9 +711,12 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
             cuts = quiet_cuts(env, a, b, size / 2, snap_ends=False)
             if len(cuts) > 2:
                 return [x for p, q in zip(cuts, cuts[1:]) for x in piece(p, q, size / 2)]
-        # 더 자를 수 없으면 앞에 붙이는 길이를 바꿔 한 번 더 받는다. 소리가 조금만 달라도 결과가 달라진다
-        again = listen(a, b, REPAIR_LEAD / 3)
-        return again if broken(again) < broken(got) else got
+        # 더 자를 수 없으면 다르게 받아 보고 가장 멀쩡한 것을 쓴다. 앞에 붙이는 길이를 바꾸면(소리가 조금만
+        # 달라도 결과가 달라진다) 받아질 때가 있고, 시코시코와 대사가 다른 귀에 있으면 대사 쪽 귀만 받으면 된다
+        tries = [got, listen(a, b, REPAIR_LEAD / 3)]
+        if broken(tries[-1]) and stereo:
+            tries += [listen(a, b, REPAIR_LEAD, ch) for ch in (0, 1)]
+        return min(tries, key=lambda g: (broken(g), -speech(g)))
 
     for start, end in regions:
         cuts = quiet_cuts(env, start, end)
