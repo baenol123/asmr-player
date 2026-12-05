@@ -75,15 +75,17 @@ def looks_like_board(meta, tracks, others):
 
 
 def pick_images(others):
-    """(지도 이미지, 규칙 이미지) 경로. 없으면 None"""
-    images = [o for o in others if o["kind"] == "image"]
-
-    def rank(o, words):
-        return (0 if words.search(o["name"]) else 1, o["path"].count("/"), o["path"])
-    maps = sorted((o for o in images if MAP_WORDS.search(o["name"])), key=lambda o: rank(o, MAP_WORDS))
+    """(지도 이미지, 규칙 이미지) 경로. 없으면 None. 받다 만 빈 파일(0바이트)은 건너뛴다"""
+    images = [o for o in others if o["kind"] == "image" and o.get("size") != 0]
+    maps = sorted((o for o in images if MAP_WORDS.search(o["name"])), key=lambda o: (o["path"].count("/"), o["path"]))
     rules = sorted((o for o in images if RULE_WORDS.search(o["name"]) and not MAP_WORDS.search(o["name"])),
-                   key=lambda o: rank(o, RULE_WORDS))
+                   key=lambda o: (o["path"].count("/"), o["path"]))
     return (maps[0]["path"] if maps else None), (rules[0]["path"] if rules else None)
+
+
+def empty_maps(others):
+    """지도처럼 보이는데 비어 있는(0바이트) 이미지 이름. 다운로드가 실패하면 빈 파일만 남는다"""
+    return [o["name"] for o in others if o["kind"] == "image" and o.get("size") == 0 and MAP_WORDS.search(o["name"])]
 
 
 def basic_board(tracks, title):

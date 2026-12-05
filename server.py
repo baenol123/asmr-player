@@ -364,11 +364,18 @@ def scan_work_dir_uncached(folder):
             return (pri, len(str(r.parent)), natural_key(r.name))
         cover = str(Path(folder.name) / sorted(images, key=img_rank)[0]).replace("\\", "/")
 
+    def size_of(rel):
+        try:
+            return (folder / rel).stat().st_size
+        except OSError:
+            return None
+
     others_out = [{
         "path": str(Path(folder.name) / rel).replace("\\", "/"),
         "name": rel.name,
         "folder": str(rel.parent).replace("\\", "/") if str(rel.parent) != "." else "",
         "kind": kind,
+        "size": size_of(rel),   # 0 이면 받다 만 빈 파일이다
     } for rel, kind in sorted(others, key=lambda x: (natural_key(str(x[0].parent)), natural_key(x[0].name)))]
     return out, cover, others_out
 
@@ -474,7 +481,9 @@ def api_board(work_id):
             if data.get("error"):
                 return jsonify({**out, "error": data["error"]})
         if not map_rel:
-            return jsonify({**out, "error": "지도 이미지를 찾지 못했습니다"})
+            empty = boardgen.empty_maps(others)
+            return jsonify({**out, "error": f"지도 이미지가 빈 파일(0바이트)입니다: {empty[0]}. 다운로드가 실패했을 수 있으니 다시 받아 주세요"
+                            if empty else "지도 이미지를 찾지 못했습니다"})
         if not subgen.openai_key():
             return jsonify({**out, "error": "OpenAI 키가 없어 지도를 읽지 못했습니다"})
         _board_jobs.add(key)
