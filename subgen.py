@@ -101,6 +101,7 @@ REPEAT_RUN = re.compile(r"(.{1,4}?)\1{14,}")   # 같은 1~4글자가 15번 넘�
 REPAIR_PAD = 45        # 무너진 줄 앞뒤로 이만큼(초)을 함께 다시 받아쓴다 — 빠진 대사는 그 사이에 있다
 REPAIR_PIECE = 60      # 다시 받아쓸 때 한 조각 길이(초). 조용한 곳에서 자른다
 REPAIR_MIN_PIECE = 15  # 다시 받은 조각도 무너지면 반씩 잘라 이 길이까지 다시 받는다
+REPAIR_LEAD = 8        # 다시 받을 때 조각 앞에 붙여 보내는 초(그 부분 줄은 버린다)
 MAX_REPEAT_UNITS = 8   # 자막에 남길 같은 소리 반복 횟수
 EL_SENTENCE_END = re.compile(r"[.!?…。！？]\s*$")
 CJK = re.compile(r"[一-鿿㐀-䶿]")
@@ -582,6 +583,13 @@ def degenerate_marks(blocks):
     return sorted({i for i, b in enumerate(blocks) if REPEAT_RUN.search(_bare(b["text"]))} | set(crushed))
 
 
+def too_fast(blocks):
+    """사람이 말할 수 없는 빠르기(초당 20글자 넘게)의 줄들 — 같은 소리를 지어내 늘어놓았거나
+    여러 대사를 한 시각에 몰아 버린 것."""
+    return [b for b in blocks
+            if len(_bare(b["text"])) >= 10 and len(_bare(b["text"])) / max(b["end"] - b["start"], 0.05) > 20]
+
+
 def degenerate_regions(blocks, total):
     """다시 받아쓸 구간 [(시작, 끝)]. 무너진 줄 앞뒤로, 제대로 된 대사가 나오는 곳까지 넓힌다 —
     빠진 대사는 무너진 줄 사이의 빈 곳에 있다. 트랙 대부분이 무너졌으면 트랙 전체를 돌려준다."""
@@ -659,23 +667,76 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
     regions = degenerate_regions(blocks, len(env) / ENVELOPE_RATE)
     ffmpeg = shutil.which("ffmpeg")
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    mix = [] if channel is None else ["-af", f"pan=mono|c0=c{channel}"]
+    stereo = channel is None and channel_count(audio) >= 2
     seconds = sum(e - s for s, e in regions)
     log(f"받아쓰기가 무너진 구간 {len(regions)}곳({seconds:.0f}초)을 1분 단위로 다시 받아씁니다: {audio.name}"
         + ("" if channel is None else f" ({'왼쪽' if channel == 0 else '오른쪽'})"))
 
-    def piece(a, b, size):
-        clip = Path(folder) / f"fix_{channel}_{int(a * 100)}_{int(b * 100)}.mp3"
-        r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}",
-                            "-i", str(audio), "-vn", "-sn", "-dn", *mix, "-c:a", "libmp3lame", "-b:a", "128k",
+    def listen(a, b, ch):
+        # 조각이 시코시코로 곧장 시작하면 처음부터 무너지기 쉽다. 앞 몇 초를 붙여 받고 그 부분의 줄은 버린다
+        lead = max(0.0, a - REPAIR_LEAD)
+        clip = Path(folder) / f"fix_{'m' if ch is None else ch}_{int(a * 100)}_{int(b * 100)}.mp3"
+        pan = [] if ch is None else ["-af", f"pan=mono|c0=c{ch}"]
+        r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{lead:.2f}", "-t", f"{b - lead:.2f}",
+                            "-i", str(audio), "-vn", "-sn", "-dn", *pan, "-c:a", "libmp3lame", "-b:a", "128k",
                             str(clip)], capture_output=True, creationflags=flags)
         if r.returncode:
             raise RuntimeError("오디오를 자르지 못했습니다: " + r.stderr.decode("utf-8", "replace")[-200:])
-        got = with_retry(lambda: transcribe_chunk(clip, a, key, keyterms))
+        got = with_retry(lambda: transcribe_chunk(clip, lead, key, keyterms))
+        return [x for x in got if (x["start"] + x["end"]) / 2 >= a]
+
+    def halves(a, b, size, each):
+        cuts = quiet_cuts(env, a, b, size / 2, snap_ends=False)
+        return [x for p, q in zip(cuts, cuts[1:]) for x in each(p, q, size / 2)]
+
+    def louder_only(left, right, a, b):
+        """양쪽 다 받아졌을 때: 같은 말을 양쪽에서 들은 줄은 그동안 더 작게 들린 쪽 것을 버린다
+        (반대쪽에서 새어 든 소리를 잘못 들은 것)."""
+        raw = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}",
+                              "-i", str(audio), "-vn", "-ac", "2", "-ar", "8000", "-f", "s16le", "-"],
+                             capture_output=True, creationflags=flags).stdout
+        pcm = np.abs(np.frombuffer(raw[:len(raw) // 320 * 320], np.int16).astype(np.float32)).reshape(-1, 80, 2)
+        level = pcm.mean(axis=1)   # 초당 100개, 좌우
+
+        def quieter(line, ch):
+            i = max(0, int((line["start"] - a) * ENVELOPE_RATE))
+            seg = level[i:max(i + 1, int((line["end"] - a) * ENVELOPE_RATE) + 1)]
+            return len(seg) > 0 and seg[:, ch].mean() < seg[:, 1 - ch].mean()
+
+        def echo(p, q):
+            if min(p["end"], q["end"]) - max(p["start"], q["start"]) <= -0.3:
+                return False
+            na, nb = _norm_line(p["text"]), _norm_line(q["text"])
+            return len(na) <= 2 or SequenceMatcher(None, na, nb).ratio() >= 0.4
+
+        lines = [(x, 0) for x in left] + [(x, 1) for x in right]
+        return sorted((x for x, ch in lines
+                       if not (quieter(x, ch) and any(o != ch and echo(x, y) for y, o in lines))),
+                      key=lambda x: x["start"])
+
+    def sides(a, b, size, fallback):
+        """좌우를 따로 받아 무너지지 않은 쪽만 쓴다. 둘 다 무너지면 반씩 더 잘라 본다.
+        새어 든 시코시코를 제 속도로 적은 줄은 괜찮다 — 말이 안 되게 빠른 줄이 있을 때만 무너진 것으로 본다."""
+        got = [listen(a, b, ch) for ch in (0, 1)]
+        ok = [not too_fast(s) for s in got]
+        if any(ok):
+            merged = louder_only(*got, a, b) if all(ok) else got[ok.index(True)]
+            return [{**x, "speaker": None} for x in merged]
+        if size / 2 >= REPAIR_MIN_PIECE:
+            return halves(a, b, size, lambda p, q, s: sides(p, q, s, fallback))
+        return [x for x in fallback if a <= (x["start"] + x["end"]) / 2 < b]
+
+    def piece(a, b, size):
+        got = listen(a, b, channel)
+        if not degenerate_marks(got):
+            return got
+        # 반복 소리와 대사가 서로 다른 귀에 있으면 섞인 소리로는 몇 번을 잘라도 대사가 묻힌다.
+        # 좌우를 반씩(30초, 15초) 잘라 따로 받는다. 무너진 쪽에 새어 든 대사는 시각이 엉망이라 버린다
+        if stereo and size / 2 >= REPAIR_MIN_PIECE:
+            return halves(a, b, size, lambda p, q, s: sides(p, q, s, got))
         # 1분 조각도 무너질 때가 있다. 그러면 반씩 더 잘라(30초, 15초) 다시 받는다
-        if size / 2 >= REPAIR_MIN_PIECE and degenerate_marks(got):
-            cuts = quiet_cuts(env, a, b, size / 2, snap_ends=False)
-            return [x for p, q in zip(cuts, cuts[1:]) for x in piece(p, q, size / 2)]
+        if size / 2 >= REPAIR_MIN_PIECE:
+            return halves(a, b, size, piece)
         return got
 
     for start, end in regions:
