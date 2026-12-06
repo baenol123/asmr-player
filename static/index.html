@@ -1413,7 +1413,7 @@ async function openBoard(w) {
 }
 
 function freshBoardState(diff) {
-  return { pos: bDef.start, started: false, roll: 0, targets: [], seen: [], diff: diff || bDef.dice[0].key };
+  return { pos: bDef.start, started: false, roll: 0, targets: [], seen: [], hist: [], diff: diff || bDef.dice[0].key };
 }
 
 function showBoard(info) {
@@ -1583,14 +1583,19 @@ function renderBoard() {
   $("b-piece").style.transform = `translate(${t.c * BPX + BW - 22}px, ${t.r * BPY + BH - 22}px)`;
   document.querySelectorAll("#b-diff button").forEach(el => el.classList.toggle("on", el.dataset.k === st.diff));
   if (!bRolling) $("b-die").textContent = st.raw || st.roll || "–";   // 주사위에는 실제로 나온 눈
-  $("b-roll").disabled = bRolling || !st.started || done || st.targets.length > 0 || (needDir && dir == null);
+  // 작품 규칙에 주사위를 연달아 던지는 일이 많아서(같은 눈 두 번, 칸 과제 등) 언제든 굴릴 수 있다.
+  // 칸을 고르기 전에 다시 굴리면 새 눈으로 갈 칸을 다시 띄운다
+  $("b-roll").disabled = bRolling;
   const name = n => n === def.start ? "START" : n === def.goal ? "GOAL" : n + "칸";
   const here = name(st.pos);
   const viaMsg = via.length ? `<span class="b-via">${via.map(n => n + "칸").join("·")}을 지나가면 그 칸 음성부터 들어요</span>` : "";
   // 눈을 빼는 난이도면 실제로 나온 눈도 보여 준다: "1칸 (주사위 3 − 2)"
   const minus = (def.dice.find(d => d.key === st.diff) || {}).minus || 0;
   const moved = `<b>${st.roll}칸</b>` + (st.raw && minus ? ` (주사위 ${st.raw} − ${minus}${st.raw - minus < 1 ? ", 1칸으로" : ""})` : "");
-  $("b-msg").innerHTML =
+  // 최근에 나온 눈 (오른쪽이 방금 나온 눈). 같은 눈이 연달아 나왔는지 보기 쉽게
+  const hist = (st.hist || []).length > 1
+    ? `<span class="b-via">최근 눈 ${st.hist.map((x, k) => k === st.hist.length - 1 ? `<b>${x}</b>` : x).join(" · ")}</span>` : "";
+  $("b-msg").innerHTML = (
     !st.started ? `<b>START</b> 칸을 눌러 시작 음성을 들으세요<span class="b-via">빛나지 않은 칸도 누르면 말을 그 칸으로 옮겨 들어요</span>` :
     done ? "<b>골인!</b> 다시 하려면 처음부터를 누르세요" :
     st.targets.length > 1 ? `${moved} — 빛나는 칸 중 갈 곳을 고르세요${viaMsg}` :
@@ -1598,7 +1603,7 @@ function renderBoard() {
     st.roll && st.noMove ? `${moved} — 갈 수 있는 칸이 없어요. 다시 굴리세요` :
     needDir && dir == null ? `지금 <b>${here}</b>. 굴리기 전에 갈 방향을 고르세요 (빛나는 칸 쪽)` :
     needDir ? `<b>${name(dir)}</b> 쪽으로 갑니다. 주사위를 굴리세요<span class="b-via">다른 쪽 칸을 누르면 방향을 바꿔요</span>` :
-    `지금 <b>${here}</b>. 다 들었으면 주사위를 굴리세요`;
+    `지금 <b>${here}</b>. 다 들었으면 주사위를 굴리세요`) + hist;
 }
 
 function rollBoardDice() {
@@ -1617,10 +1622,13 @@ function rollBoardDice() {
     $("b-die").classList.remove("rolling");
     const raw = 1 + Math.floor(Math.random() * faces), roll = Math.max(1, raw - minus);
     bState.roll = roll; bState.raw = minus ? raw : 0;
-    bState.targets = boardTargets(bDef, bState.pos, roll, bState.dir);
-    bState.noMove = !bState.targets.length;
+    bState.hist = [...(bState.hist || []), raw].slice(-5);
+    // 시작 전이나 골인 뒤에는 눈만 보여 주고 말은 움직이지 않는다
+    const moving = bState.started && bState.pos !== bDef.goal;
+    bState.targets = moving ? boardTargets(bDef, bState.pos, roll, bState.dir) : [];
+    bState.noMove = moving && !bState.targets.length;
     saveBoardState(); renderBoard();
-    const first = document.querySelector("#b-svg .b-tile.target");
+    const first = moving && document.querySelector("#b-svg .b-tile.target");
     if (first) first.scrollIntoView({ block: "center", behavior: "smooth" });
   }, 70);
 }
