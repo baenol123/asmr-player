@@ -103,6 +103,14 @@ REPAIR_PIECE = 60      # 다시 받아쓸 때 한 조각 길이(초). 조용한 
 REPAIR_MIN_PIECE = 15  # 다시 받은 조각도 무너지면 반씩 잘라 이 길이까지 다시 받는다
 REPAIR_LEAD = 8        # 다시 받을 때 조각 앞에 붙여 보내는 초(그 부분 줄은 버린다)
 MAX_REPEAT_UNITS = 8   # 자막에 남길 같은 소리 반복 횟수
+# 시코시코와 대사가 겹친 곳은 글자는 잡혀도 단어 시각이 한 점에 몰려 0초짜리 줄(화면에 안 뜸)이 생기고,
+# 다시 받은 조각끼리 겹친 곳엔 같은 말이 두 번 들어간다. 자막으로 쓰기 전에 시각을 펴고 겹친 말을 지운다
+SHOW_RATE = 6          # 시각이 뭉개진 줄을 띄울 시간: 초당 이만큼 글자 (보통 대사는 초당 4.5글자 안팎)
+SHOW_MIN = 0.8         # 시각이 뭉개진 줄을 띄우는 최소 초 (자리가 모자라면 다음 줄과 겹쳐서라도 이만큼 띄운다)
+SHOW_MAX = 5           # 시각이 뭉개진 줄을 늘려 줄 때 최대 초
+DUP_REACH = 10         # 이 초 안에 같은 말(한쪽이 다른 쪽에 들어 있음)이 또 나오면 한 줄만 남긴다
+DUP_MIN_CHARS = 4      # 이보다 짧은 말은 시간이 실제로 겹칠 때만 같은 줄로 본다
+KANJI_DIGITS = str.maketrans("零〇一二三四五六七八九", "00123456789")
 EL_SENTENCE_END = re.compile(r"[.!?…。！？]\s*$")
 CJK = re.compile(r"[一-鿿㐀-䶿]")
 TIME = r"(?:\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{1,3}"
@@ -666,6 +674,83 @@ def compress_repeats(blocks):
     return out
 
 
+def _dup_key(text):
+    """같은 말인지 견줄 때 쓰는 글자들. 화자 표시·문장부호를 빼고 한자 숫자는 아라비아 숫자로 맞춘다."""
+    return _bare(re.sub(r"^\s*-\s*", "", text)).translate(KANJI_DIGITS)
+
+
+def _show_need(b):
+    return min(max(len(_dup_key(b["text"])) / SHOW_RATE, SHOW_MIN), SHOW_MAX)
+
+
+def _squeezed(b):
+    """읽을 시간의 절반도 못 뜨는 줄 — 단어 시각이 한 점에 몰린 것."""
+    return b["end"] - b["start"] < _show_need(b) / 2
+
+
+def tidy_timing(blocks):
+    """가까이 겹쳐 나온 같은 말은 한 줄만 남기고, 시각이 뭉개진 줄은 읽을 수 있게 펴 준다.
+    멀쩡한 줄의 시각과 줄의 다른 값(화자 등)은 그대로 둔다."""
+    kept = []
+    for b in sorted(({**b} for b in blocks), key=lambda b: b["start"]):
+        key = _dup_key(b["text"])
+        dup = None
+        for k in range(len(kept) - 1, -1, -1):
+            o = kept[k]
+            if o["start"] < b["start"] - DUP_REACH:
+                break
+            short, long_ = sorted((_dup_key(o["text"]), key), key=len)
+            if not short or short not in long_:
+                continue
+            if len(short) < DUP_MIN_CHARS:
+                same = b["start"] < o["end"]   # 'いい' 같은 짧은 말은 다른 줄에도 흔하다
+            else:
+                # 떨어져 있는 같은 말은 어느 한쪽 시각이 뭉개졌을 때만 한 번 한 말이 두 번 잡힌 것으로 본다
+                # (둘 다 멀쩡하면 정말로 두 번 말한 것)
+                same = b["start"] <= o["end"] + 1.0 or _squeezed(o) or _squeezed(b)
+            if same:
+                dup = k
+                break
+        if dup is None:
+            kept.append(b)
+            continue
+        o = kept[dup]
+        # 더 온전한(긴) 쪽을, 길이가 같으면 시각이 멀쩡한 쪽을 남긴다
+        better = b if (len(key), not _squeezed(b)) > (len(_dup_key(o["text"])), not _squeezed(o)) else o
+        if b["start"] <= o["end"] + 1.0:   # 붙어 있으면 두 줄의 시간을 합친다
+            better = {**better, "start": min(o["start"], b["start"]), "end": max(o["end"], b["end"])}
+        kept[dup] = better
+    kept.sort(key=lambda b: b["start"])
+
+    out, i = [], 0
+    while i < len(kept):
+        if not _squeezed(kept[i]):
+            out.append(kept[i])
+            i += 1
+            continue
+        j = i
+        while j < len(kept) and _squeezed(kept[j]):
+            j += 1
+        run, m = kept[i:j], j - i
+        left = out[-1]["end"] if out else 0.0
+        if left > run[0]["start"] + 1:
+            left = run[0]["start"]   # 앞 줄 한가운데서 나온 줄이면 뒤로 밀지 않고 앞 줄과 겹쳐 띄운다
+        right = kept[j]["start"] if j < len(kept) else run[-1]["start"] + _show_need(run[-1]) + m * SHOW_MIN
+        right = max(right, left)
+        # 1) 시작 시각은 되도록 그대로 두고, 한 점에 몰린 줄만 SHOW_MIN 씩 벌려 놓는다.
+        #    다음 줄까지 자리가 모자라면 넘쳐서 다음 줄과 겹쳐 뜬다(플레이어는 겹친 줄을 위아래로 쌓아 보여 준다)
+        starts, cursor = [], left
+        for n, b in enumerate(run):
+            s = max(min(max(b["start"], cursor), right - (m - n) * SHOW_MIN), cursor)
+            starts.append(s)
+            cursor = s + SHOW_MIN
+        # 2) 끝은 읽을 시간만큼 늘리되 다음 줄이 시작하기 전까지만
+        for b, s, limit in zip(run, starts, starts[1:] + [right]):
+            out.append({**b, "start": s, "end": max(min(s + _show_need(b), limit), s + SHOW_MIN)})
+        i = j
+    return sorted(out, key=lambda b: b["start"])
+
+
 def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
     """무너진 구간만 1분 안팎으로 잘라 '군소리 없이'(no_verbatim) 다시 받아써서 그 구간의 줄을 바꿔 끼운다.
 
@@ -739,8 +824,8 @@ def transcribe(audio, keyterms=(), stereo=False):
 
         if stereo and channel_count(audio) >= 2:
             sides = [[{**b, "speaker": ch} for b in filter_hallucinations(run(ch))] for ch in (0, 1)]
-            return blocks_to_rows(merge_channels(*sides))
-        return blocks_to_rows(filter_hallucinations(run(None)))
+            return blocks_to_rows(tidy_timing(merge_channels(*sides)))
+        return blocks_to_rows(tidy_timing(filter_hallucinations(run(None))))
 
 
 # ── 번역 ─────────────────────────────────────────────────────────────
