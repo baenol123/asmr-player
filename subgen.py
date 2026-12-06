@@ -108,6 +108,7 @@ MAX_REPEAT_UNITS = 8   # 자막에 남길 같은 소리 반복 횟수
 SHOW_RATE = 6          # 시각이 뭉개진 줄을 띄울 시간: 초당 이만큼 글자 (보통 대사는 초당 4.5글자 안팎)
 SHOW_MIN = 0.8         # 시각이 뭉개진 줄을 띄우는 최소 초 (자리가 모자라면 다음 줄과 겹쳐서라도 이만큼 띄운다)
 SHOW_MAX = 5           # 시각이 뭉개진 줄을 늘려 줄 때 최대 초
+SHOW_VISIBLE = 0.3     # 이보다 짧게 뜨는 줄은 사실상 안 보인다
 DUP_REACH = 10         # 이 초 안에 같은 말(한쪽이 다른 쪽에 들어 있음)이 또 나오면 한 줄만 남긴다
 DUP_MIN_CHARS = 4      # 이보다 짧은 말은 시간이 실제로 겹칠 때만 같은 줄로 본다
 KANJI_DIGITS = str.maketrans("零〇一二三四五六七八九", "00123456789")
@@ -684,13 +685,19 @@ def _show_need(b):
 
 
 def _squeezed(b):
-    """읽을 시간의 절반도 못 뜨는 줄 — 단어 시각이 한 점에 몰린 것."""
+    """읽을 시간의 절반도 못 뜨는 줄."""
     return b["end"] - b["start"] < _show_need(b) / 2
 
 
+def _crushed(b):
+    """단어 시각이 한 점에 몰린 줄 — 사람이 말할 수 없는 빠르기거나 거의 0초."""
+    d = b["end"] - b["start"]
+    return d < SHOW_VISIBLE or len(_dup_key(b["text"])) / max(d, 0.01) > 20
+
+
 def tidy_timing(blocks):
-    """가까이 겹쳐 나온 같은 말은 한 줄만 남기고, 시각이 뭉개진 줄은 읽을 수 있게 펴 준다.
-    멀쩡한 줄의 시각과 줄의 다른 값(화자 등)은 그대로 둔다."""
+    """겹쳐 나온 같은 말은 한 줄만 남기고, 시각이 뭉개진 줄은 읽을 수 있게 펴 준다.
+    멀쩡한 줄은 시각도 내용도 그대로 둔다 — 정말로 두 번 말한 줄, 짧게 지나가는 줄을 건드리지 않게."""
     kept = []
     for b in sorted(({**b} for b in blocks), key=lambda b: b["start"]):
         key = _dup_key(b["text"])
@@ -702,52 +709,45 @@ def tidy_timing(blocks):
             short, long_ = sorted((_dup_key(o["text"]), key), key=len)
             if not short or short not in long_:
                 continue
-            if len(short) < DUP_MIN_CHARS:
-                same = b["start"] < o["end"]   # 'いい' 같은 짧은 말은 다른 줄에도 흔하다
-            else:
-                # 떨어져 있는 같은 말은 어느 한쪽 시각이 뭉개졌을 때만 한 번 한 말이 두 번 잡힌 것으로 본다
-                # (둘 다 멀쩡하면 정말로 두 번 말한 것)
-                same = b["start"] <= o["end"] + 1.0 or _squeezed(o) or _squeezed(b)
-            if same:
+            # 시간이 겹치면 한 말이 두 번 잡힌 것(받아쓰기는 한 줄씩 차례로 나온다). 떨어져 있으면 어느 한쪽
+            # 시각이 뭉개졌고 짧은 쪽이 긴 쪽의 절반 이상일 때만 — 둘 다 멀쩡하면 정말로 두 번 말한 것이고,
+            # '気持ちいい？' 와 '乳首カリカリ気持ちいいんだ' 처럼 일부만 같은 줄은 다른 말이다
+            if b["start"] < o["end"] - 0.05 or (
+                    len(short) >= DUP_MIN_CHARS and len(short) * 2 >= len(long_) and (_crushed(o) or _crushed(b))):
                 dup = k
                 break
         if dup is None:
             kept.append(b)
             continue
         o = kept[dup]
-        # 더 온전한(긴) 쪽을, 길이가 같으면 시각이 멀쩡한 쪽을 남긴다
-        better = b if (len(key), not _squeezed(b)) > (len(_dup_key(o["text"])), not _squeezed(o)) else o
-        if b["start"] <= o["end"] + 1.0:   # 붙어 있으면 두 줄의 시간을 합친다
+        # 시각이 멀쩡한 쪽을, 둘 다 같으면 더 온전한(긴) 쪽을 남긴다 — 멀쩡히 뜨던 줄이 늦게 뜨는 일이 없게
+        better = b if (not _crushed(b), len(key)) > (not _crushed(o), len(_dup_key(o["text"]))) else o
+        if b["start"] < o["end"]:   # 겹쳐 있으면 두 줄의 시간을 합친다
             better = {**better, "start": min(o["start"], b["start"]), "end": max(o["end"], b["end"])}
         kept[dup] = better
     kept.sort(key=lambda b: b["start"])
 
-    out, i = [], 0
-    while i < len(kept):
-        if not _squeezed(kept[i]):
-            out.append(kept[i])
-            i += 1
+    # 한 점에 몰린 대사 줄들은 SHOW_MIN 씩 차례로 벌려 놓는다. 멀쩡한 줄과 짧은 소리의 시작은 옮기지 않는다
+    starts = []
+    for n, b in enumerate(kept):
+        s = b["start"]
+        if n and _crushed(b) and _crushed(kept[n - 1]) and len(_dup_key(b["text"])) >= DUP_MIN_CHARS:
+            s = max(s, starts[-1] + SHOW_MIN)
+        starts.append(s)
+    out = []
+    for n, b in enumerate(kept):
+        s = starts[n]
+        if not _squeezed(b) and s == b["start"]:
+            out.append(b)
             continue
-        j = i
-        while j < len(kept) and _squeezed(kept[j]):
-            j += 1
-        run, m = kept[i:j], j - i
-        left = out[-1]["end"] if out else 0.0
-        if left > run[0]["start"] + 1:
-            left = run[0]["start"]   # 앞 줄 한가운데서 나온 줄이면 뒤로 밀지 않고 앞 줄과 겹쳐 띄운다
-        right = kept[j]["start"] if j < len(kept) else run[-1]["start"] + _show_need(run[-1]) + m * SHOW_MIN
-        right = max(right, left)
-        # 1) 시작 시각은 되도록 그대로 두고, 한 점에 몰린 줄만 SHOW_MIN 씩 벌려 놓는다.
-        #    다음 줄까지 자리가 모자라면 넘쳐서 다음 줄과 겹쳐 뜬다(플레이어는 겹친 줄을 위아래로 쌓아 보여 준다)
-        starts, cursor = [], left
-        for n, b in enumerate(run):
-            s = max(min(max(b["start"], cursor), right - (m - n) * SHOW_MIN), cursor)
-            starts.append(s)
-            cursor = s + SHOW_MIN
-        # 2) 끝은 읽을 시간만큼 늘리되 다음 줄이 시작하기 전까지만
-        for b, s, limit in zip(run, starts, starts[1:] + [right]):
-            out.append({**b, "start": s, "end": max(min(s + _show_need(b), limit), s + SHOW_MIN)})
-        i = j
+        # 끝은 읽을 시간만큼 늘리되 다음 줄이 시작하기 전까지만. 벌려 놓은 줄과 안 보이던 대사 줄은 자리가
+        # 모자라도 SHOW_MIN 은 띄운다(다음 줄과 겹치면 플레이어가 위아래로 쌓아 보여 준다). 'あっ' 같은 짧은
+        # 소리는 그대로 둔다 — 원래 짧게 지나가는 소리라 늘리면 다음 대사와 겹쳐 지저분해진다
+        limit = starts[n + 1] if n + 1 < len(kept) else s + SHOW_MAX
+        end = min(s + _show_need(b), max(limit, s))
+        if s > b["start"] or (_crushed(b) and len(_dup_key(b["text"])) >= DUP_MIN_CHARS):
+            end = max(end, s + SHOW_MIN)
+        out.append({**b, "start": s, "end": max(end, b["end"])})
     return sorted(out, key=lambda b: b["start"])
 
 
