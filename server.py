@@ -29,6 +29,7 @@ from pathlib import Path
 import requests
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 
+import access
 import boardgen
 import subgen
 
@@ -64,6 +65,31 @@ RETRY_AFTER_TITLE_ERROR = 6 * 3600
 
 app = Flask(__name__, static_folder=str(BASE / "static"), static_url_path="/static")
 app.json.ensure_ascii = False   # 한글을 \uXXXX 로 늘리지 않는다
+
+# 같은 네트워크(학교·카페 Wi-Fi 등)의 다른 사람이 라이브러리를 보거나, 아무 RJ 코드로 유료 번역을
+# 부르지 못하게 접속 코드를 요구한다. 코드는 cache/access_token.txt 에 남아 재시작해도 그대로다.
+ACCESS_TOKEN = access.load_token(CACHE_DIR / "access_token.txt") if access.enabled() else None
+
+
+@app.before_request
+def require_access_token():
+    if not ACCESS_TOKEN:
+        return None
+    ok, remember = access.check(ACCESS_TOKEN, request.path, request.remote_addr or "", request.host,
+                                request.args.get("t"), request.cookies.get(access.COOKIE))
+    if not ok:
+        return app.response_class(access.DENIED_HTML, status=403, mimetype="text/html")
+    if remember:
+        request.environ["asmr.remember_token"] = True
+    return None
+
+
+@app.after_request
+def remember_access_token(resp):
+    if request.environ.get("asmr.remember_token"):
+        resp.set_cookie(access.COOKIE, ACCESS_TOKEN, max_age=access.COOKIE_MAX_AGE,
+                        httponly=True, samesite="Lax")
+    return resp
 
 
 def load_boards():
@@ -1065,8 +1091,11 @@ if __name__ == "__main__":
         print(f"      {BASE / 'openai_key.txt'}, {BASE / 'gemini_key.txt'}, {BASE / 'deepl_key.txt'} 중 하나에 저장하면")
         print("      재시작 없이 적용됩니다.")
     print(f"  PC에서:    http://localhost:{PORT}")
+    query = f"/?t={ACCESS_TOKEN}" if ACCESS_TOKEN else ""
     for ip in lan_ips():
-        print(f"  폰에서:    http://{ip}:{PORT}  (같은 Wi-Fi)")
+        print(f"  폰에서:    http://{ip}:{PORT}{query}  (같은 Wi-Fi)")
+    if ACCESS_TOKEN:
+        print(f"  접속 코드: {ACCESS_TOKEN}  (폰에서 처음 한 번만 필요. 끄려면 ASMR_AUTH=0)")
     print()
     if subgen.elevenlabs_key() and subgen.openai_key():
         print(f"  자막 자동 생성: ElevenLabs {subgen.ELEVENLABS_MODEL} → {subgen.OPENAI_MODEL}")
