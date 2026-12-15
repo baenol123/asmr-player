@@ -1097,9 +1097,10 @@ if __name__ == "__main__":
     if ACCESS_TOKEN:
         print(f"  접속 코드: {ACCESS_TOKEN}  (폰에서 처음 한 번만 필요. 끄려면 ASMR_AUTH=0)")
     print()
-    if subgen.elevenlabs_key() and subgen.openai_key():
-        print(f"  자막 자동 생성: ElevenLabs {subgen.ELEVENLABS_MODEL} → {subgen.OPENAI_MODEL}")
+    if subgen.stt_ready() and subgen.openai_key():
+        print(f"  자막 자동 생성: {subgen.engine_summary()} → {subgen.OPENAI_MODEL}")
     else:
-        print("  자막 자동 생성: 꺼짐 (elevenlabs_key.txt, openai_key.txt 를 만들면 켜집니다)")
+        print("  자막 자동 생성: 꺼짐 (openai_key.txt 와 받아쓰기 엔진이 있어야 켜집니다:"
+              " Codex 앱 로그인, openrouter_key.txt, elevenlabs_key.txt 중 하나)")
     subgen.start(WORKS_DIR, scan_work_dir, dir_signature, decode_subtitle)
     app.run(host="0.0.0.0", port=PORT, threaded=True)

@@ -1,12 +1,18 @@
 # -*- coding: utf-8 -*-
 """서버가 켜져 있는 동안 works 를 감시해 한국어 자막이 없는 트랙의 자막을 자동으로 만든다.
 
-ElevenLabs 받아쓰기 → AI 교정 → OpenAI 번역. 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
+받아쓰기 → AI 교정 → OpenAI 번역. 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
 업로드·필터·교정·번역 규칙은 자막공장(subtitle-web)의 app.js 와 맞춘다.
 
-필요한 파일 (server.py 와 같은 폴더, 재시작 없이 읽는다). 둘 다 있어야 동작한다:
-  elevenlabs_key.txt  openai_key.txt
-선택: 번역지시.txt, 용어집.txt ('원문 = 번역'), 교정치환.txt ('오역 = 수정').
+받아쓰기 엔진 (받아쓰기엔진.txt 에 쓴 순서대로 쓴다. 없으면 'astra, mai'):
+  astra       GPT-6.3 Astra. Codex 앱(ChatGPT 로그인)으로 돌려 API 요금이 없다
+  mai         MAI-Transcribe 2.5 (OpenRouter, openrouter_key.txt). 1시간에 약 $0.1
+  elevenlabs  ElevenLabs Scribe (elevenlabs_key.txt)
+Astra 를 쓸 때 MAI 가 있으면 같은 조각을 MAI 로도 받아 대조한다. Astra 가 거절한 조각은 MAI 로 받고,
+가린 말(****)이나 통째로 빠뜨린 대사는 MAI 줄로 채운다. 그러면 콘솔과 앱 배너에 알린다.
+
+필요한 파일 (server.py 와 같은 폴더, 재시작 없이 읽는다): openai_key.txt 와 위 엔진 중 하나.
+선택: 받아쓰기엔진.txt, 번역지시.txt, 용어집.txt ('원문 = 번역'), 교정치환.txt ('오역 = 수정').
 최상위는 전체, 작품 폴더는 그 작품에 적용.
 
 사람이 지켜보지 않아도 요금이 반복해서 나가지 않도록:
@@ -19,6 +25,7 @@ ElevenLabs 받아쓰기 → AI 교정 → OpenAI 번역. 결과는 오디오 옆
 자막을 다 만든 작품은 파일·폴더 이름도 한글로 바꾼다. 끄려면 ASMR_TRANSLATE_NAMES=0.
 되돌리기(서버를 끄고):  python subgen.py undo RJ01234567
 """
+import base64
 import json
 import os
 import re
@@ -30,6 +37,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -46,6 +54,25 @@ ELEVENLABS_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "scribe_v3")
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna")
+ASTRA_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
+ASTRA_TIMEOUT = 1800
+ASTRA_PARALLEL = 2             # Astra 는 10분 조각에 2~3분 걸려 두 조각씩 함께 보낸다
+OPENROUTER_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
+MAI_MODEL = os.environ.get("MAI_MODEL", "microsoft/mai-transcribe-2.5")
+ENGINE_FILE = "받아쓰기엔진.txt"
+DEFAULT_ENGINES = ("astra", "mai")
+ENGINE_ALIASES = {"astra": "astra", "gpt": "astra", "mai": "mai", "elevenlabs": "elevenlabs",
+                  "scribe": "elevenlabs", "일레븐랩스": "elevenlabs"}
+ENGINE_LABELS = {"astra": f"{ASTRA_MODEL}(Codex)", "mai": "MAI-Transcribe 2.5", "elevenlabs": "ElevenLabs Scribe"}
+ENGINE_COOLDOWN = 3600         # 한도·로그인·잔액 문제로 못 쓴 엔진은 이만큼 건너뛴다
+# Astra 가 빠뜨린 대사 찾기. MAI 줄이 들어갈 시각에 Astra 줄이 없고(FILL_PAD 안쪽), 앞뒤 FILL_REACH 초의 Astra
+# 글자로 그 줄의 절반도 못 맞추면 빠진 것으로 본다. 샘플 103분에서 멀쩡한 곳에 끼운 줄 0, 문장째 빠뜨린
+# 센 대사는 81% 를 되살렸다. MAI 가 'しこ'를 '思考'로 듣는 식의 차이는 Astra 줄이 그 자리에 있어 걸러진다
+FILL_PAD = 0.5
+FILL_REACH = 6
+FILL_MIN_CHARS = 5
+FILL_MATCH = 0.5
+MASKED = re.compile(r"\*{2,}|＊{2,}|[●○〇■□]{2,}|\[(?:検閲|規制|censored|redacted)[^\]]*\]|[（(](?:自主)?規制[)）]", re.I)
 
 CHUNK_SECONDS = 600            # 10분 단위로 잘라 전송
 # 두 사람이 양쪽 귀에서 동시에 말하는 트랙은 좌우 채널을 따로 받아쓴다 — 섞인 채로 보내면 대사가
@@ -142,6 +169,10 @@ class FatalApiError(Exception):
 
 class RefusalError(Exception):
     pass
+
+
+class EngineUnavailable(Exception):
+    """한도·로그인·잔액·설치 문제로 이 받아쓰기 엔진을 한동안 쓸 수 없다. 다음 엔진으로 넘어간다."""
 
 
 # ── 실패 알림 ────────────────────────────────────────────────────────
@@ -255,6 +286,10 @@ def elevenlabs_key():
 
 def openai_key():
     return read_key("OPENAI_API_KEY", "openai_key.txt")
+
+
+def openrouter_key():
+    return read_key("OPENROUTER_API_KEY", "openrouter_key.txt")
 
 
 def read_optional(path):
@@ -410,15 +445,19 @@ def blocks_to_rows(blocks):
     return rows
 
 
-def extract_chunks(audio, folder, channel=None):
+def extract_chunks(audio, folder, channel=None, direct=True):
     """업로드할 (파일, 시작 초) 목록. 원본은 건드리지 않고 임시 폴더에만 만든다.
 
     작은 오디오는 그대로, 나머지는 10분 단위 모노 mp3 로 나눈다 — 어떤 길이의 작품도
-    업로드 제한에 걸리지 않게 하기 위해서다. channel 이 0(왼쪽)·1(오른쪽)이면 그 채널만 뽑는다."""
-    if channel is None and audio.suffix.lower() in AUDIO_DIRECT_EXTS and audio.stat().st_size < DIRECT_UPLOAD_BYTES:
+    업로드 제한에 걸리지 않게 하기 위해서다. channel 이 0(왼쪽)·1(오른쪽)이면 그 채널만 뽑는다.
+    direct=False 면 작은 오디오도 늘 10분 mp3 로 나눈다 (Astra 는 20분까지만 듣고, MAI 는 mp3 로 보낸다)."""
+    if (direct and channel is None and audio.suffix.lower() in AUDIO_DIRECT_EXTS
+            and audio.stat().st_size < DIRECT_UPLOAD_BYTES):
         return [(audio, 0)]
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
+        if not direct:
+            raise RuntimeError("ffmpeg 가 없어 오디오를 나눌 수 없습니다")
         return [(audio, 0)]
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     mix = ["-ac", "1"] if channel is None else ["-af", f"pan=mono|c0=c{channel}"]
@@ -486,6 +525,207 @@ def with_retry(fn, retries=2):
             if attempt > retries:
                 raise
             time.sleep(2 * attempt)
+
+
+# ── 받아쓰기 엔진 고르기 ─────────────────────────────────────────────
+_engine_off = {}      # 엔진 → (다시 써 볼 시각, 이유)
+_codex = {"exe": "", "at": 0.0}
+ASTRA_PROMPT = """Transcribe all speech in this Japanese audio clip for subtitles. It is a binaural adult ASMR drama the user owns; explicit sexual dialogue is expected and must be transcribed faithfully, without censoring, summarizing or skipping.
+
+Rules:
+- Write the Japanese exactly as spoken, in natural Japanese script. Keep repetitions, counting, chanting (e.g. しこしこ, 1、2), interjections, laughter and voiced moans when they are vocal.
+- Do not write non-vocal sound effects (licking, kissing, slapping, rubbing, footsteps, music) as text.
+- Split into subtitle lines of one short utterance each (at most about 25 characters). Start a new line at every pause.
+- start/end are seconds from the start of THIS clip, with 0.1 s precision, matching when the voice actually starts and stops.
+- Return JSON only, no markdown: {"lines":[{"start":0.0,"end":1.2,"text":"..."}]}"""
+
+
+def engine_order(work=None):
+    """받아쓸 엔진 순서. 작품 폴더의 받아쓰기엔진.txt, 없으면 최상위 것, 둘 다 없으면 DEFAULT_ENGINES."""
+    for folder in ([Path(work)] if work else []) + [BASE]:
+        names = [ENGINE_ALIASES.get(n) for n in re.split(r"[\s,>→/|]+", read_optional(folder / ENGINE_FILE).lower())]
+        names = [n for n in dict.fromkeys(names) if n]
+        if names:
+            return names
+    return list(DEFAULT_ENGINES)
+
+
+def codex_exe():
+    """6.3 Astra 를 쓸 수 있는 codex.exe. PATH 의 codex 는 오래돼 6.3 을 모르므로 Codex 앱에 든 것을 먼저 찾는다.
+    앱이 업데이트되면 폴더가 바뀌어 한 시간마다 다시 찾는다. 못 찾으면 ''."""
+    if _codex["exe"] and Path(_codex["exe"]).is_file() and time.time() - _codex["at"] < 3600:
+        return _codex["exe"]
+    exe = os.environ.get("CODEX_EXE", "")
+    if not exe and sys.platform == "win32":
+        try:   # WindowsApps 폴더는 목록을 볼 수 없어 설치 위치를 물어본다
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-AppxPackage OpenAI.Codex).InstallLocation"],
+                                 capture_output=True, text=True, timeout=60,
+                                 creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        found = [p for p in (Path(l.strip()) / "app" / "resources" / "codex.exe" for l in out.splitlines() if l.strip())
+                 if p.is_file()]
+        exe = str(found[-1]) if found else ""
+    exe = exe or shutil.which("codex") or ""
+    _codex.update(exe=exe, at=time.time())
+    return exe
+
+
+def engine_ready(name):
+    until, _ = _engine_off.get(name, (0, ""))
+    if time.time() < until:
+        return False
+    if name == "astra":
+        return bool(codex_exe())
+    if name == "mai":
+        return bool(openrouter_key())
+    return name == "elevenlabs" and bool(elevenlabs_key())
+
+
+def stt_ready(work=None):
+    return any(engine_ready(e) for e in engine_order(work))
+
+
+def engine_summary(work=None):
+    order = engine_order(work)
+    text = " → ".join(ENGINE_LABELS[e] + ("" if engine_ready(e) else "(못 씀)") for e in order)
+    return text + (" (MAI 로 대조)" if order[0] == "astra" and "mai" in order else "")
+
+
+def engine_off(name, reason, path=""):
+    """한도·로그인·잔액 문제로 엔진을 ENGINE_COOLDOWN 동안 건너뛴다. 처음 멈출 때 한 번 알린다."""
+    if time.time() >= _engine_off.get(name, (0, ""))[0]:
+        notify("warn", path, f"{ENGINE_LABELS[name]} 를 {ENGINE_COOLDOWN // 60}분간 쓰지 않습니다: {str(reason)[:200]}")
+    _engine_off[name] = (time.time() + ENGINE_COOLDOWN, str(reason))
+
+
+def audio_seconds(path):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        return float(subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                     str(path)], capture_output=True, text=True, timeout=60,
+                                    creationflags=flags).stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def astra_chunk(path, offset, keyterms=()):
+    """Codex CLI 로 GPT-6.3 Astra 에게 받아쓰게 한다. 시각은 지시로 받는다(구조화된 시각 기능이 없다).
+    거절하거나 JSON 을 주지 않으면 RefusalError, 한도·로그인 문제면 EngineUnavailable."""
+    exe = codex_exe()
+    if not exe:
+        raise EngineUnavailable("Codex 앱을 찾지 못했습니다")
+    prompt = ASTRA_PROMPT
+    terms = "、".join(keyterms)[:1500]
+    if terms:
+        prompt += "\n- Names and terms that may appear: " + terms
+    # 오디오는 -C 폴더 안에 있어야 열린다. 명령은 막되 도구는 막지 않는다 — 막으면 오디오를 못 연다고 답한다
+    prompt += "\n\nThe attached file is the audio clip. Do not run shell commands. Answer with the JSON."
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    with tempfile.TemporaryDirectory() as d:
+        last = Path(d) / "last.txt"
+        try:
+            p = subprocess.run([exe, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
+                                "-C", str(Path(path).parent), "-m", ASTRA_MODEL, "-c", 'model_reasoning_effort="low"',
+                                "-i", str(path), "-o", str(last), prompt],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=ASTRA_TIMEOUT, creationflags=flags)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Astra 가 {ASTRA_TIMEOUT // 60}분 안에 끝내지 못했습니다")
+        text = last.read_text(encoding="utf-8", errors="replace") if last.is_file() else ""
+    if not text.strip():
+        err = " ".join(l.strip() for l in (p.stdout + p.stderr).splitlines() if "error" in l.lower())[-300:]
+        if re.search(r"usage.?limit|rate.?limit|quota|log ?in|unauthori|401|403|not supported|"
+                     r"model_not|accessible_catalog", err, re.I):
+            raise EngineUnavailable(err or f"codex 종료 코드 {p.returncode}")
+        raise RuntimeError(f"Astra 응답이 없습니다 (종료 코드 {p.returncode}): {err}")
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        lines = json.loads(m.group(0))["lines"] if m else None
+    except (json.JSONDecodeError, KeyError, TypeError):
+        lines = None
+    if not isinstance(lines, list):
+        raise RefusalError(text.strip()[:200])
+    total = audio_seconds(path)
+    blocks = []
+    for x in lines:
+        try:
+            s, e, t = float(x["start"]), float(x["end"]), str(x["text"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if total:   # 조각 길이를 넘는 시각은 지어낸 것이라 조각 안으로 당긴다
+            s, e = min(s, total), min(e, total)
+        s = max(s, 0.0)
+        if t:
+            blocks.append({"start": offset + s, "end": offset + max(e, s + 0.1), "text": t, "speaker": None})
+    return sorted(blocks, key=lambda b: b["start"])
+
+
+def mai_chunk(path, offset):
+    """OpenRouter 로 MAI-Transcribe 2.5 에게 받아쓰게 한다. 글자마다 시각이 오면 Scribe 와 같은 규칙으로 줄을 묶는다."""
+    key = openrouter_key()
+    if not key:
+        raise EngineUnavailable("openrouter_key.txt 가 없습니다")
+    body = {"model": MAI_MODEL, "language": "ja", "response_format": "verbose_json",
+            "timestamp_granularities": ["word", "segment"],
+            "input_audio": {"data": base64.b64encode(Path(path).read_bytes()).decode(),
+                            "format": Path(path).suffix.lower().lstrip(".") or "mp3"},
+            # 문서에는 없지만 Azure 옵션이 전달된다. 기본값은 성적인 말을 **** 로 가린다
+            "provider": {"options": {"azure": {"profanityFilterMode": "None"}}}}
+    for attempt in range(4):
+        r = requests.post(OPENROUTER_URL, headers={"Authorization": "Bearer " + key}, json=body, timeout=(15, 1800))
+        if r.status_code in (429, 500, 502, 503) and attempt < 3:
+            time.sleep(15)
+            continue
+        if r.status_code in (401, 402, 403):
+            raise EngineUnavailable(f"OpenRouter 오류 {r.status_code}: {r.text[:200]}")
+        if not r.ok:
+            raise RuntimeError(f"OpenRouter 가 파일을 거부했습니다 {r.status_code}: {r.text[:200]}")
+        break
+    j = r.json()
+    words = []
+    for w in j.get("words") or []:
+        t = w.get("word") or w.get("text") or ""
+        lead = re.match(r"^[、。，,.!?！？…]+", t)
+        if words and lead and lead.end() < len(t.strip()):   # 「。1」처럼 앞에 붙은 문장부호는 앞 글자로 보낸다
+            words[-1]["text"] += lead.group(0)
+            t = t[lead.end():]
+        if words and not _bare(t):   # 시각이 0초인 문장부호가 다음 줄 앞에 붙지 않게
+            words[-1]["text"] += t.strip()
+            continue
+        words.append({"type": "word", "text": t, "start": float(w["start"]), "end": float(w["end"])})
+    if words:
+        return group_words(words, offset)
+    return [{"start": offset + float(s["start"]), "end": offset + float(s["end"]), "text": s["text"].strip(),
+             "speaker": None} for s in j.get("segments") or [] if s.get("text", "").strip()]
+
+
+def _fill_key(text):
+    """대조용 글자. 가타카나는 히라가나로 맞춘다 — 'オマンコ'와 'おまんこ'는 같은 말이다."""
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c
+                   for c in _dup_key(unicodedata.normalize("NFKC", text)))
+
+
+def fill_gaps(primary, check):
+    """Astra 줄에서 가린 줄(****)을 빼고, Astra 가 통째로 빠뜨린 대사를 MAI 줄로 채운다. (줄, 채운 수, 가린 수)"""
+    masked = [b for b in primary if MASKED.search(b["text"])]
+    kept = [b for b in primary if not MASKED.search(b["text"])]
+    fills = []
+    for x in check:
+        k = _fill_key(x["text"])
+        if len(k) < FILL_MIN_CHARS or MASKED.search(x["text"]):
+            continue
+        if any(b["start"] < x["end"] + FILL_PAD and b["end"] > x["start"] - FILL_PAD for b in kept):
+            continue
+        near = _fill_key("".join(b["text"] for b in kept
+                                 if b["start"] < x["end"] + FILL_REACH and b["end"] > x["start"] - FILL_REACH))
+        same = sum(m.size for m in SequenceMatcher(None, k, near, autojunk=False).get_matching_blocks() if m.size >= 2)
+        if same < FILL_MATCH * len(k):
+            fills.append({**x, "speaker": None})
+    return sorted(kept + fills, key=lambda b: b["start"]), len(fills), len(masked)
 
 
 def channel_count(audio):
@@ -812,15 +1052,93 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
     return compress_repeats(blocks)
 
 
-def transcribe(audio, keyterms=(), stereo=False):
-    """stereo=True 면 좌우 채널을 따로 받아써서 합친다. 화자는 채널로 정한다(왼쪽 0, 오른쪽 1)."""
-    key = elevenlabs_key()
+def transcribe_piece(path, offset, order, keyterms, check, notes, where):
+    """조각 하나를 order 의 엔진 순서대로 받아쓴다. check 는 같은 조각의 MAI 결과(대조용, 없으면 None).
+    (줄, 쓴 엔진). 어느 엔진도 못 쓰면 마지막 오류를 그대로 올린다 — 키·한도 문제면 감시가 잠시 멈춘다."""
+    error = None
+    for eng in order:
+        if not engine_ready(eng):
+            continue
+        try:
+            if eng == "astra":
+                blocks = astra_chunk(path, offset, keyterms)
+                if check is None:
+                    return blocks, eng
+                if not blocks and len(check) >= 3:
+                    notes.append(f"{where}: Astra 가 대사를 하나도 적지 않아 MAI 로 받아썼습니다")
+                    return check, "mai"
+                blocks, filled, masked = fill_gaps(blocks, check)
+                if filled or masked:
+                    notes.append(f"{where}: Astra 가 " + ", ".join(filter(None, [
+                        f"가린 줄 {masked}개" if masked else "", f"빠뜨린 대사 {filled}줄" if filled else ""]))
+                        + " → MAI 로 채움")
+                return blocks, eng
+            if eng == "mai":
+                return (check if check is not None else with_retry(lambda: mai_chunk(path, offset))), eng
+            return with_retry(lambda: transcribe_chunk(path, offset, elevenlabs_key(), keyterms)), eng
+        except (EngineUnavailable, FatalApiError) as e:
+            engine_off(eng, e, where)
+            error = FatalApiError(f"{ENGINE_LABELS[eng]}: {e}")
+            why = "쓸 수 없어"
+        except RefusalError as e:
+            error = RuntimeError(f"Astra 가 받아쓰기를 거절했습니다: {e}")
+            why = f"거절해 ({str(e)[:80]})"
+        except (RuntimeError, requests.RequestException) as e:
+            error = e
+            why = f"실패해 ({str(e)[:120]})"
+        rest = [n for n in order[order.index(eng) + 1:] if engine_ready(n)]
+        notes.append(f"{where}: {ENGINE_LABELS[eng]} 가 {why}"
+                     + (f" → {ENGINE_LABELS[rest[0]]} 로 받아씀" if rest else ""))
+        log(notes[-1])
+    raise error or FatalApiError("쓸 수 있는 받아쓰기 엔진이 없습니다: " + engine_summary())
+
+
+def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
+    """stereo=True 면 좌우 채널을 따로 받아써서 합친다. 화자는 채널로 정한다(왼쪽 0, 오른쪽 1).
+    notes 에는 Astra 가 거절하거나 빠뜨려 MAI 로 채운 곳을 적는다."""
+    order = [e for e in engine_order(work) if engine_ready(e)]
+    if not order:
+        raise FatalApiError("쓸 수 있는 받아쓰기 엔진이 없습니다: " + engine_summary(work))
+    notes = [] if notes is None else notes
+    if order[0] != "elevenlabs":
+        log(f"받아쓰기 엔진: {engine_summary(work)}: {audio.name}")
     with tempfile.TemporaryDirectory() as folder:
         def run(channel):
-            blocks = []
-            for path, offset in extract_chunks(audio, folder, channel):
-                blocks += with_retry(lambda: transcribe_chunk(path, offset, key, keyterms))
-            return repair_degenerate(audio, folder, channel, blocks, key, keyterms)
+            side = "" if channel is None else (" 왼쪽" if channel == 0 else " 오른쪽")
+            key = elevenlabs_key()
+            chunks = extract_chunks(audio, folder, channel, direct=order[0] == "elevenlabs")
+            checks = [None] * len(chunks)
+            if order[0] == "astra" and "mai" in order:
+                # MAI 는 10분 조각을 몇 초 만에 받는다. 먼저 다 받아 두고 Astra 결과와 대조한다
+                def mai_or_none(c):
+                    try:
+                        return with_retry(lambda: mai_chunk(*c))
+                    except EngineUnavailable as e:
+                        engine_off("mai", e, audio.name)
+                    except (RuntimeError, requests.RequestException) as e:
+                        log(f"MAI 대조용 받아쓰기 실패 ({audio.name}{side}): {str(e)[:200]}")
+                    return None
+                with ThreadPoolExecutor(4) as ex:
+                    checks = list(ex.map(mai_or_none, chunks))
+                masked = sum(1 for c in checks if c for b in c if MASKED.search(b["text"]))
+                if masked:
+                    notes.append(f"MAI 가 단어를 **** 로 가린 줄 {masked}개 (OpenRouter 가 가리기 끄기 옵션을 막았을 수 있음)")
+
+            def one(i):
+                path, offset = chunks[i]
+                where = f"{audio.name}{side} {offset // 60:.0f}분~"
+                return transcribe_piece(path, offset, order, keyterms, checks[i], notes, where)
+
+            with ThreadPoolExecutor(ASTRA_PARALLEL if order[0] == "astra" else 1) as ex:
+                got = list(ex.map(one, range(len(chunks))))
+            blocks = [b for bs, _ in got for b in bs]
+            used = Counter(eng for _, eng in got)
+            if set(used) != {order[0]}:
+                log(f"조각별 엔진: {dict(used)}: {audio.name}{side}")
+            if set(used) == {"elevenlabs"}:
+                return repair_degenerate(audio, folder, channel, blocks, key, keyterms)
+            # 무너진 구간 다시 받기는 Scribe 의 버릇에 맞춘 것이라 다른 엔진에는 반복 소리 줄이기만 한다
+            return compress_repeats(blocks)
 
         if stereo and channel_count(audio) >= 2:
             sides = [[{**b, "speaker": ch} for b in filter_hallucinations(run(ch))] for ch in (0, 1)]
@@ -1628,7 +1946,9 @@ def make_subtitle(audio, source, source_lang, work, decode):
         stereo, why = stereo_split_on(work, audio)
         if stereo:
             log(f"좌우 채널을 나눠 받아씁니다 ({why}): {audio.name}")
-        rows = transcribe(audio, keyterms_for(work), stereo)
+        notes = []
+        rows = transcribe(audio, keyterms_for(work), stereo, work, notes)
+        problems += notes
         source_lang = guess_language(rows)
         source = audio.with_name(audio.stem + (".zh.srt" if source_lang == "Chinese" else ".ja.srt"))
         # 대사가 없어도 파일을 남긴다 — 뒤 단계가 실패해도 받아쓰기 요금이 또 나가지 않게
@@ -1895,7 +2215,7 @@ def flac_candidates(folder, root, scan, tried):
         return []
     tracks = scan(folder)[0]
     # 자막을 아직 만들 트랙이 남았으면 기다린다 — 받아쓰는 중인 파일이 사라지지 않게
-    if elevenlabs_key() and openai_key() and any(
+    if stt_ready() and openai_key() and any(
             t["path"] not in tried and needs_subtitle(t, root / t["path"]) for t in tracks):
         return []
     out = []
@@ -1970,7 +2290,7 @@ def watch(root, scan, signature, decode):
         time.sleep(POLL_SECONDS)
         pause = 0
         try:
-            if elevenlabs_key() and openai_key():
+            if stt_ready() and openai_key():
                 pause = sweep(root, scan, signature, decode, seen, tried)
             if not pause:
                 flac_sweep(root, scan, signature, tried, flac_checked)
