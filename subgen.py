@@ -79,6 +79,13 @@ SNAP_MIN_CHARS = 4
 SNAP_MATCH = 0.7
 SNAP_MAX_SHIFT = 2.5
 MASKED = re.compile(r"\*{2,}|＊{2,}|[●○〇■□]{2,}|\[(?:検閲|規制|censored|redacted)[^\]]*\]|[（(](?:自主)?規制[)）]", re.I)
+# 신음·숨소리·웃음만 있는 줄 빼기 (drop_vocal_noise). 사람이 만든 자막은 이런 줄을 거의 두지 않는다.
+# 받아쓰기 지시문은 그대로 신음을 적게 둔다 — Astra 가 신음 자리를 비우면 MAI 의 신음 줄이 '빠뜨린 대사'로 채워진다
+DROP_VOCAL_NOISE = os.environ.get("KEEP_MOANS", "") == ""
+VOCAL_KANA = set("あぁいぃうぅえぇおぉんっはひふへほゃゅょむ")
+VOCAL_WORDS = {"はい", "はーい", "うん", "ううん", "うーん", "ふん", "ふーん", "へえ", "へー", "へぇ", "ほう", "ほー",
+               "おい", "いい", "いえ", "いいえ", "あーあ", "え", "えっ", "えー", "ええ", "えい", "えいっ", "うえ", "うえー"}
+VOCAL_WORD_RUN = re.compile("(?:" + "|".join(sorted(VOCAL_WORDS, key=len, reverse=True)) + ")+")   # 'うんうんうん'
 
 CHUNK_SECONDS = 600            # 10분 단위로 잘라 전송
 # 두 사람이 양쪽 귀에서 동시에 말하는 트랙은 좌우 채널을 따로 받아쓴다 — 섞인 채로 보내면 대사가
@@ -437,6 +444,31 @@ def filter_hallucinations(blocks):
         else:
             prev, repeat = text, 0
         kept.append(b)
+    return kept
+
+
+def is_vocal_noise(text):
+    """신음·숨소리·웃음만 있는 줄인가 (あっ, んっ、はぁ, ふふっ, あははっ, ハァ…).
+    'はい'·'うん'·'ふーん' 같은 대답, '?' 가 붙은 되물음, 말이 한 마디라도 섞인 줄('はぁ、はぁって')은 대사로 본다."""
+    t = unicodedata.normalize("NFKC", re.sub(r"^\s*-\s*", "", text)).strip()
+    if not t or re.search(r"[?？]", t):
+        return False
+    parts = [p for p in re.split(r"[\s、。，,.!！…・♡♥〜~]+", t) if p]
+    for p in parts:
+        hira = "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in p)
+        core = hira.replace("ー", "")
+        if VOCAL_WORD_RUN.fullmatch(hira) or VOCAL_WORD_RUN.fullmatch(core) or not core \
+                or any(c not in VOCAL_KANA for c in core):
+            return False
+    return bool(parts)
+
+
+def drop_vocal_noise(blocks, name=""):
+    if not DROP_VOCAL_NOISE:
+        return blocks
+    kept = [b for b in blocks if not is_vocal_noise(b["text"])]
+    if len(kept) < len(blocks):
+        log(f"신음·숨소리·웃음만 있는 줄 {len(blocks) - len(kept)}개를 뺌: {name}")
     return kept
 
 
@@ -1192,9 +1224,10 @@ def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
             return compress_repeats(blocks)
 
         if stereo and channel_count(audio) >= 2:
-            sides = [[{**b, "speaker": ch} for b in filter_hallucinations(run(ch))] for ch in (0, 1)]
+            sides = [[{**b, "speaker": ch} for b in filter_hallucinations(drop_vocal_noise(run(ch), audio.name))]
+                     for ch in (0, 1)]
             return blocks_to_rows(tidy_timing(merge_channels(*sides)))
-        return blocks_to_rows(tidy_timing(filter_hallucinations(run(None))))
+        return blocks_to_rows(tidy_timing(filter_hallucinations(drop_vocal_noise(run(None), audio.name))))
 
 
 # ── 번역 ─────────────────────────────────────────────────────────────

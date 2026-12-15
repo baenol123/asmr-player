@@ -49,5 +49,22 @@ class NameTest(unittest.TestCase):
         self.assertNotIn("/", next(iter(out.values())))
 
 
+class VocalNoiseTest(unittest.TestCase):
+    def test_drops_moans_breaths_and_laughs(self):
+        for text in ["はぁ", "ハァ…♡", "- んっ、あっ", "ふふっ。", "あははっ、ふふっ。", "あんあん、あんあん。", "んー。"]:
+            self.assertTrue(subgen.is_vocal_noise(text), text)
+
+    def test_keeps_answers_questions_and_speech(self):
+        for text in ["はい", "ええ。", "うんうんうん。", "ふーん", "あーあ", "えいっ", "んー？", "え?",
+                     "しこしこ", "1、2", "はぁ、はぁって", "んっ、気持ちいい", ""]:
+            self.assertFalse(subgen.is_vocal_noise(text), text)
+
+    def test_drop_keeps_order_and_other_fields(self):
+        blocks = [{"start": 0.0, "end": 1.0, "text": "まずは", "speaker": None},
+                  {"start": 1.0, "end": 2.0, "text": "んっ、あっ", "speaker": None},
+                  {"start": 2.0, "end": 3.0, "text": "準備です", "speaker": 1}]
+        self.assertEqual(subgen.drop_vocal_noise(blocks), [blocks[0], blocks[2]])
+
+
 if __name__ == "__main__":
     unittest.main()
