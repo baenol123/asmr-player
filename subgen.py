@@ -26,6 +26,7 @@ Astra 를 쓸 때 MAI 가 있으면 같은 조각을 MAI 로도 받아 대조한
 되돌리기(서버를 끄고):  python subgen.py undo RJ01234567
 """
 import base64
+import bisect
 import json
 import os
 import re
@@ -72,6 +73,11 @@ FILL_PAD = 0.5
 FILL_REACH = 6
 FILL_MIN_CHARS = 5
 FILL_MATCH = 0.5
+# Astra 줄 시각을 MAI 가 잰 글자 시각으로 바로잡기 (snap_times)
+SNAP_REACH = 3
+SNAP_MIN_CHARS = 4
+SNAP_MATCH = 0.7
+SNAP_MAX_SHIFT = 2.5
 MASKED = re.compile(r"\*{2,}|＊{2,}|[●○〇■□]{2,}|\[(?:検閲|規制|censored|redacted)[^\]]*\]|[（(](?:自主)?規制[)）]", re.I)
 
 CHUNK_SECONDS = 600            # 10분 단위로 잘라 전송
@@ -665,7 +671,12 @@ def astra_chunk(path, offset, keyterms=()):
 
 
 def mai_chunk(path, offset):
-    """OpenRouter 로 MAI-Transcribe 2.5 에게 받아쓰게 한다. 글자마다 시각이 오면 Scribe 와 같은 규칙으로 줄을 묶는다."""
+    return mai_transcribe(path, offset)[0]
+
+
+def mai_transcribe(path, offset):
+    """OpenRouter 로 MAI-Transcribe 2.5 에게 받아쓰게 한다. 글자마다 시각이 오면 Scribe 와 같은 규칙으로 줄을 묶는다.
+    (줄, 글자 시각 목록). 글자 시각은 Astra 줄의 시각을 바로잡는 데 쓴다."""
     key = openrouter_key()
     if not key:
         raise EngineUnavailable("openrouter_key.txt 가 없습니다")
@@ -698,9 +709,9 @@ def mai_chunk(path, offset):
             continue
         words.append({"type": "word", "text": t, "start": float(w["start"]), "end": float(w["end"])})
     if words:
-        return group_words(words, offset)
+        return group_words(words, offset), [{**w, "start": w["start"] + offset, "end": w["end"] + offset} for w in words]
     return [{"start": offset + float(s["start"]), "end": offset + float(s["end"]), "text": s["text"].strip(),
-             "speaker": None} for s in j.get("segments") or [] if s.get("text", "").strip()]
+             "speaker": None} for s in j.get("segments") or [] if s.get("text", "").strip()], []
 
 
 def _fill_key(text):
@@ -726,6 +737,43 @@ def fill_gaps(primary, check):
         if same < FILL_MATCH * len(k):
             fills.append({**x, "speaker": None})
     return sorted(kept + fills, key=lambda b: b["start"]), len(fills), len(masked)
+
+
+def snap_times(blocks, words):
+    """Astra 줄의 시각을 MAI 가 잰 글자 시각으로 바로잡는다. (줄, 고친 수)
+
+    Astra 는 시각을 짐작해 적어 가끔 한 줄씩 1초 남짓 빗나간다. 줄 첫머리가 앞뒤 SNAP_REACH 초 안의 MAI 글자와
+    맞고, 그 첫머리가 그 안에 한 번만 나올 때만 옮긴다 — 'しこしこ' 처럼 같은 말이 되풀이되는 곳에서 엉뚱한
+    자리로 옮기지 않게. 끝은 줄 끝까지 맞았으면 MAI 시각으로, 아니면 시작을 옮긴 만큼 함께 옮긴다."""
+    chars = [(c, w["start"], w["end"]) for w in words for c in _fill_key(w["text"])]
+    if not chars:
+        return blocks, 0
+    starts = [c[1] for c in chars]
+    out, moved = [], 0
+    for b in blocks:
+        k = _fill_key(b["text"])
+        new = None
+        # 'しこしこ' 처럼 같은 소리를 되풀이한 줄은 MAI 가 대부분 빼고 적어, 한 번만 나오는 것처럼 보여도 짝이 아닐 수 있다
+        if len(k) >= SNAP_MIN_CHARS and not re.fullmatch(r"(.{1,4}?)\1+.{0,2}", k):
+            lo = bisect.bisect_left(starts, b["start"] - SNAP_REACH)
+            hi = bisect.bisect_right(starts, b["end"] + SNAP_REACH)
+            win = "".join(c[0] for c in chars[lo:hi])
+            hits = [m for m in SequenceMatcher(None, k, win, autojunk=False).get_matching_blocks() if m.size >= 2]
+            if hits and hits[0].a <= 1 and hits[0].size >= 3 and sum(m.size for m in hits) >= SNAP_MATCH * len(k):
+                head = win[hits[0].b:hits[0].b + min(hits[0].size, 5)]
+                start = chars[lo + hits[0].b][1]
+                if win.count(head) == 1 and abs(start - b["start"]) <= SNAP_MAX_SHIFT:
+                    last = hits[-1]
+                    end = (chars[lo + last.b + last.size - 1][2] if last.a + last.size >= len(k) - 1
+                           else b["end"] + start - b["start"])
+                    new = {**b, "start": start, "end": max(end, start + 0.3)}
+        # 앞 줄보다 앞으로 넘어가면 짝을 잘못 찾은 것이라 그대로 둔다
+        if new and (not out or new["start"] >= out[-1]["start"]) and abs(new["start"] - b["start"]) >= 0.05:
+            out.append(new)
+            moved += 1
+        else:
+            out.append(b)
+    return out, moved
 
 
 def channel_count(audio):
@@ -1053,7 +1101,7 @@ def repair_degenerate(audio, folder, channel, blocks, key, keyterms):
 
 
 def transcribe_piece(path, offset, order, keyterms, check, notes, where):
-    """조각 하나를 order 의 엔진 순서대로 받아쓴다. check 는 같은 조각의 MAI 결과(대조용, 없으면 None).
+    """조각 하나를 order 의 엔진 순서대로 받아쓴다. check 는 같은 조각의 MAI 결과 (줄, 글자 시각). 없으면 None.
     (줄, 쓴 엔진). 어느 엔진도 못 쓰면 마지막 오류를 그대로 올린다 — 키·한도 문제면 감시가 잠시 멈춘다."""
     error = None
     for eng in order:
@@ -1064,17 +1112,19 @@ def transcribe_piece(path, offset, order, keyterms, check, notes, where):
                 blocks = astra_chunk(path, offset, keyterms)
                 if check is None:
                     return blocks, eng
-                if not blocks and len(check) >= 3:
+                mai_blocks, mai_words = check
+                if not blocks and len(mai_blocks) >= 3:
                     notes.append(f"{where}: Astra 가 대사를 하나도 적지 않아 MAI 로 받아썼습니다")
-                    return check, "mai"
-                blocks, filled, masked = fill_gaps(blocks, check)
+                    return mai_blocks, "mai"
+                blocks, _ = snap_times(blocks, mai_words)
+                blocks, filled, masked = fill_gaps(blocks, mai_blocks)
                 if filled or masked:
                     notes.append(f"{where}: Astra 가 " + ", ".join(filter(None, [
                         f"가린 줄 {masked}개" if masked else "", f"빠뜨린 대사 {filled}줄" if filled else ""]))
                         + " → MAI 로 채움")
                 return blocks, eng
             if eng == "mai":
-                return (check if check is not None else with_retry(lambda: mai_chunk(path, offset))), eng
+                return (check[0] if check is not None else with_retry(lambda: mai_chunk(path, offset))), eng
             return with_retry(lambda: transcribe_chunk(path, offset, elevenlabs_key(), keyterms)), eng
         except (EngineUnavailable, FatalApiError) as e:
             engine_off(eng, e, where)
@@ -1109,10 +1159,11 @@ def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
             chunks = extract_chunks(audio, folder, channel, direct=order[0] == "elevenlabs")
             checks = [None] * len(chunks)
             if order[0] == "astra" and "mai" in order:
-                # MAI 는 10분 조각을 몇 초 만에 받는다. 먼저 다 받아 두고 Astra 결과와 대조한다
+                # MAI 는 10분 조각을 몇 초 만에 받는다. 먼저 다 받아 두고 Astra 결과와 대조하고, MAI 가 잰 글자
+                # 시각으로 Astra 줄 시각을 바로잡는다
                 def mai_or_none(c):
                     try:
-                        return with_retry(lambda: mai_chunk(*c))
+                        return with_retry(lambda: mai_transcribe(*c))
                     except EngineUnavailable as e:
                         engine_off("mai", e, audio.name)
                     except (RuntimeError, requests.RequestException) as e:
@@ -1120,7 +1171,7 @@ def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
                     return None
                 with ThreadPoolExecutor(4) as ex:
                     checks = list(ex.map(mai_or_none, chunks))
-                masked = sum(1 for c in checks if c for b in c if MASKED.search(b["text"]))
+                masked = sum(1 for c in checks if c for b in c[0] if MASKED.search(b["text"]))
                 if masked:
                     notes.append(f"MAI 가 단어를 **** 로 가린 줄 {masked}개 (OpenRouter 가 가리기 끄기 옵션을 막았을 수 있음)")
 
