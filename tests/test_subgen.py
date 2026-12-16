@@ -108,11 +108,14 @@ class ChunkTest(unittest.TestCase):
                            check=True)
             out = Path(d) / "out"
             out.mkdir()
+            real = subgen.audio_seconds
             try:
                 subgen.CHUNK_SECONDS = 1
+                # 전체 길이를 모를 때 쓰는 단순 분할 — 겹쳐 자르기는 끝 조각에도 앞 3초가 붙는다
+                subgen.audio_seconds = lambda p: None if Path(p) == audio else real(p)
                 chunks = subgen.extract_chunks(audio, out, direct=False)
             finally:
-                subgen.CHUNK_SECONDS = saved
+                subgen.CHUNK_SECONDS, subgen.audio_seconds = saved, real
         self.assertEqual([start for _, start in chunks], [0, 1])
 
 
