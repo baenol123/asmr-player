@@ -1,3 +1,4 @@
 flask
 requests
 numpy
+pykakasi>=2.2,<3

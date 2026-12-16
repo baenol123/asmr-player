@@ -3,6 +3,9 @@
 번역지시.txt
 용어집.txt
 교정치환.txt
+자막품질.txt
+수정예시.txt
+*.asmrmeta
 
 # 작품과 생성물
 works/*

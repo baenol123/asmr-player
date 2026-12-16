@@ -465,7 +465,11 @@ body.immersive #p-cue { flex: 1; max-height: none; line-height: 1.7; }
 .fail-i { padding: 6px 0; border-top: 1px solid rgba(255,255,255,.3); overflow-wrap: anywhere; }
 .fail-i b { display: block; }
 .set-area { display: block; margin-top: 12px; font-size: 12px; color: var(--fg-dim); }
-.set-area textarea {
+.set-area select { cursor: pointer; }
+.set-note { font-size: 12px; color: var(--fg-dim); line-height: 1.5; margin-top: 6px; }
+.set-check { display: flex; gap: 6px; align-items: flex-start; margin: 10px 0 0; font-size: 12px; line-height: 1.5; }
+.set-check input { accent-color: var(--accent2); }
+.set-area textarea, .set-area select {
   display: block; box-sizing: border-box; width: 100%; margin-top: 5px; padding: 7px 8px; resize: vertical;
   font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
 }
@@ -694,6 +698,18 @@ body.immersive #p-cue { flex: 1; max-height: none; line-height: 1.7; }
     <input id="set-color" type="color" title="직접 선택">
   </div>
   <div class="set-sep"></div>
+  <label class="set-area">자동 자막 품질
+    <select id="set-quality" disabled aria-describedby="quality-info">
+      <option value="economy">절약 · MAI 우선</option>
+      <option value="standard">표준 · 의심 구간 검수</option>
+      <option value="best">최고 · 전체 검수</option>
+    </select>
+  </label>
+  <div class="set-note" id="quality-info" aria-live="polite"></div>
+  <label class="set-check"><input type="checkbox" id="set-learn" disabled>
+    <span>같은 작품에서 직접 고친 자막을 번역 예시로 보내기</span>
+  </label>
+  <div class="set-note">켠 뒤 생성한 자막을 수정하면 비슷한 대사를 번역할 때 원문과 수정문을 최대 4쌍까지 번역 API에 보내요.</div>
   <label class="set-area">번역 지시
     <textarea id="set-style" rows="3" disabled spellcheck="false" placeholder="예: 화자는 주인공의 여자친구. 반말을 쓴다"></textarea>
   </label>
@@ -1347,9 +1363,23 @@ const toggleSettings = () => {
   if (open) loadTranslateSettings();
 };
 const TRANSLATE_FIELDS = [["style", "set-style"], ["glossary", "set-glossary"], ["corrections", "set-corrections"]];
+const QUALITY_INFO = {
+  economy: "작품 요약과 번역 검수를 생략해요. 받아쓰기 엔진을 직접 지정했다면 그 순서를 써요.",
+  standard: "작품 문맥 분석과 의심 구간 검수에 API를 추가로 사용해요. 부분 재전사는 트랙당 최대 1회예요.",
+  best: "작품 문맥을 분석하고 모든 번역을 검수해요. 부분 재전사는 트랙당 최대 3회예요. 추가 사용량이 발생해요."
+};
+function showQualityInfo() {
+  $("quality-info").textContent = QUALITY_INFO[$("set-quality").value];
+}
 async function loadTranslateSettings() {
   try {
-    const s = await (await fetch("/api/translate-settings")).json();
+    const res = await fetch("/api/translate-settings");
+    if (!res.ok) throw new Error(res.status);
+    const s = await res.json();
+    $("set-quality").value = s.quality || "standard";
+    $("set-learn").checked = !!s.learn;
+    $("set-quality").disabled = $("set-learn").disabled = false;
+    showQualityInfo();
     for (const [k, id] of TRANSLATE_FIELDS) {
       if (document.activeElement !== $(id)) $(id).value = s[k];
       $(id).disabled = false;
@@ -1360,13 +1390,18 @@ async function saveTranslateSettings() {
   try {
     const r = await fetch("/api/translate-settings", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.fromEntries(TRANSLATE_FIELDS.map(([k, id]) => [k, $(id).value]))),
+      body: JSON.stringify({
+        ...Object.fromEntries(TRANSLATE_FIELDS.map(([k, id]) => [k, $(id).value])),
+        quality: $("set-quality").value, learn: $("set-learn").checked
+      }),
     });
     if (!r.ok) throw new Error(r.status);
     showToast("번역 설정을 저장했습니다");
   } catch (e) { showToast("번역 설정을 저장하지 못했습니다"); }
 }
 TRANSLATE_FIELDS.forEach(([, id]) => $(id).onchange = saveTranslateSettings);
+$("set-quality").onchange = () => { showQualityInfo(); saveTranslateSettings(); };
+$("set-learn").onchange = saveTranslateSettings;
 $("p-aa").onclick = toggleSettings;
 $("setbtn").onclick = toggleSettings;
 // 패널 바깥을 누르면 닫기

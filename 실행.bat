@@ -10,7 +10,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -c "import flask, requests, numpy" 2> nul
+python -c "import flask, requests, numpy, pykakasi" 2> nul
 if errorlevel 1 (
     echo 필요한 패키지를 설치합니다...
     python -m pip install -r requirements.txt

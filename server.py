@@ -1013,6 +1013,10 @@ def api_translate_settings():
         values = [data.get(k) for k in subgen.SETTINGS_FILES]
         if not all(isinstance(v, str) for v in values) or sum(map(len, values)) > 30000:
             abort(400)
+        if "quality" in data and data["quality"] not in subgen.dialogue.MODES:
+            abort(400)
+        if "learn" in data and not isinstance(data["learn"], bool):
+            abort(400)
         subgen.save_settings(data)
     return jsonify(subgen.load_settings())
 
