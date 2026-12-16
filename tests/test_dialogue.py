@@ -199,6 +199,44 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(out[0]["text"], "안녕")
         self.assertTrue(notes)
 
+    def test_review_http_error_keeps_initial_translation(self):
+        notes = []
+        with patch.object(sg, "call_openai", side_effect=[response((0, "안녕")), sg.requests.HTTPError("408")]):
+            out, _ = sg.translate_rows([cue()], self.folder, "Japanese", mode="best", notes=notes)
+        self.assertEqual(out[0]["text"], "안녕")
+        self.assertTrue(notes)
+
+    def test_guide_http_error_still_translates(self):
+        work = self.folder / "test"
+        work.mkdir()
+        audio = work / "a.mp3"
+        audio.write_bytes(b"test")
+        track = dict(path="test/a.mp3", srtLang="ja", srt="test/a.ja.srt")
+        sg.write_srt(audio.with_suffix(".ja.srt"), [cue()])
+        with patch.object(sg, "call_openai", side_effect=[sg.requests.HTTPError("422"), response((0, "안녕"))]), \
+                patch.object(sg, "notify"):
+            self.assertEqual(sg.process_work(work, self.folder, lambda f: ([track],), bytes.decode, set()), 0)
+        self.assertTrue(audio.with_suffix(".ko.srt").exists())
+
+    def test_pause_while_transcribing_still_translates_ready_tracks(self):
+        # 두 번째 트랙에서 Astra 한도에 걸려도 받아쓰기를 마친 첫 트랙은 번역까지 끝낸다
+        work = self.folder / "W"
+        work.mkdir()
+        for i in range(2):
+            (work / f"{i}.mp3").write_bytes(b"test")
+        sg.write_srt(work / "0.ja.srt", [cue("おはよう")])
+        tracks = [dict(path="W/0.mp3", srtLang="ja", srt="W/0.ja.srt"), dict(path="W/1.mp3", srtLang=None, srt=None)]
+        info = {k: "선후배" for k in dialogue.PROFILE_FIELDS}
+        tried = set()
+        with patch.object(sg, "call_openai", side_effect=[info, response((0, "안녕"))]), \
+                patch.object(sg, "stereo_split_on", return_value=(False, "")), \
+                patch.object(sg, "transcribe", side_effect=sg.FatalApiError("usage limit")), \
+                patch.object(sg, "notify"):
+            pause = sg.process_work(work, self.folder, lambda f: (tracks,), bytes.decode, tried)
+        self.assertEqual(pause, sg.PAUSE_ON_API_ERROR)
+        self.assertTrue((work / "0.ko.srt").exists())
+        self.assertEqual(tried, {"W/0.mp3"})
+
     def test_rescore_accepts_only_better_alignment_within_limit(self):
         rows = speech.corroborate([cue("全然違う", i) for i in (2, 7)], [cue("おはよう", i) for i in (2, 7)])
         with patch.object(sg, "engine_ready", return_value=True), patch.object(sg, "clip_audio") as clip, \

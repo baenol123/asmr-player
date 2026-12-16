@@ -566,14 +566,23 @@ def extract_chunks(audio, folder, channel=None, direct=True):
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     mix = ["-ac", "1"] if channel is None else ["-af", f"pan=mono|c0=c{channel}"]
     name = "out" if channel is None else f"ch{channel}"
-    duration = audio_seconds(audio) if not direct else None
+    duration = None
+    if not direct:
+        # 겹쳐 자를 기준 길이는 실제로 디코딩해서 잰다 — VBR mp3·ADTS aac 는 ffprobe 가 비트레이트로 짐작해
+        # 뒷부분을 빠뜨리거나 빈 조각을 만든다. 디코딩한 WAV 는 재확인(recheck_speech)에도 쓴다
+        full = Path(folder) / f"{name}_full.wav"
+        r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(audio), "-vn", "-sn", "-dn",
+                            *mix, "-ar", "16000", "-c:a", "pcm_s16le", str(full)], capture_output=True, creationflags=flags)
+        duration = audio_seconds(full) if not r.returncode and full.is_file() else None
     if duration and CHUNK_SECONDS < duration < 86400 * 7:
         # 경계 양쪽 3초씩 겹쳐 보낸다. 조각의 실제 시작을 전체 시각으로 더한다.
         out = []
         for i in range(0, math.ceil(duration), CHUNK_SECONDS):
+            if duration - i < MIN_CHUNK_SECONDS:
+                break   # 1초도 안 남은 끝 — 앞 조각이 겹쳐 들은 3초 안에 있다
             start = max(0, i - 3)
             dest = Path(folder) / f"{name}_{i}.mp3"
-            clip_audio(audio, dest, start, min(duration, i + CHUNK_SECONDS + 3) - start, channel)
+            clip_audio(full, dest, start, min(duration, i + CHUNK_SECONDS + 3) - start)
             out.append((dest, start))
         return out
     r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(audio), "-vn", "-sn", "-dn",
@@ -777,16 +786,17 @@ def astra_chunk(path, offset, keyterms=()):
             if not isinstance(x, dict) or not isinstance(x.get("text"), str):
                 continue
             s, e, t = float(x["start"]), float(x["end"]), x["text"].strip()
-            if not math.isfinite(s) or not math.isfinite(e) or e <= 0:
+            if not math.isfinite(s) or not math.isfinite(e):
                 continue
         except (KeyError, TypeError, ValueError):
             continue
-        if total:   # 조각 길이를 넘는 시각은 지어낸 것이라 조각 안으로 당긴다
+        if total and s > total + 5:
+            continue   # 조각 밖 한참 뒤의 시각 — 지어낸 줄이다
+        if total:   # 조각 끝을 조금 넘는 시각은 조각 안으로 당긴다 (마지막 대사가 사라지지 않게)
             s, e = min(s, total), min(e, total)
         s = max(s, 0.0)
-        if t and (not total or s < total):
-            end = min(total, max(e, s + 0.1)) if total else max(e, s + 0.1)
-            blocks.append({"start": offset + s, "end": offset + end, "text": t, "speaker": None,
+        if t:
+            blocks.append({"start": offset + s, "end": offset + max(e, s + 0.1), "text": t, "speaker": None,
                            **speech.hints(x)})
     return sorted(blocks, key=lambda b: b["start"])
 
@@ -1282,8 +1292,12 @@ def recheck_speech(blocks, audio, folder, channel, keyterms, limit, notes):
         used += 1
         dest = Path(folder) / f"listen-{channel}-{used}.mp3"
         start = max(0, b["start"] - 2)
+        full = Path(folder) / f"{'out' if channel is None else f'ch{channel}'}_full.wav"
         try:
-            clip_audio(audio, dest, start, b["end"] + 2 - start, channel)
+            if full.is_file():
+                clip_audio(full, dest, start, b["end"] + 2 - start)
+            else:
+                clip_audio(audio, dest, start, b["end"] + 2 - start, channel)
             candidates = [speech.compare(c, [b["_reference"]]) for c in astra_chunk(dest, start, keyterms)
                           if speech.overlap(c, b) >= 0.5 * (b["end"] - b["start"]) and not MASKED.search(c["text"])]
         except EngineUnavailable as exc:
@@ -1586,8 +1600,11 @@ def translate_rows(rows, work, source_lang, *, mode=None, guide=None, memory=Non
                 translated.update(dialogue.review(batch, translated, opts, review_mode, call_openai))
                 if progress:
                     progress.remember(cache_key, translated, True)
-        except (RefusalError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-            # 키·장애 문제는 감시기의 공통 일시정지 경로로 보낸다.
+        except (requests.RequestException, RefusalError, ValueError, KeyError, IndexError, TypeError,
+                AttributeError) as exc:
+            if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                raise   # 연결 장애는 잠시 쉬었다가 저장해 둔 초벌부터 검수를 이어 간다
+            # 그 밖의 실패로 이미 값을 치른 최초 번역을 버리지 않는다. 키·한도 문제(FatalApiError)는 위로 간다
             review_mode = "economy"
             if notes is not None:
                 notes.append(f"이 트랙의 나머지 검수 생략, 최초 번역 유지 ({type(exc).__name__})")
@@ -2422,7 +2439,7 @@ def process_work(folder, root, scan, decode, tried):
                 break
             listing = scan(folder)[0]
         tracks = {t["path"]: t for t in listing}
-        pending = {}
+        pending, held = {}, 0
         for track in listing:
             path = track["path"]
             audio = root / path
@@ -2457,10 +2474,13 @@ def process_work(folder, root, scan, decode, tried):
             except Exception as exc:
                 pause = pause_after_error(exc, path)
                 if pause:
-                    return pause
+                    held = pause   # 이미 받아쓴 트랙은 번역까지 마치고 멈춘다 — Astra 한도가 며칠 갈 수 있다
+                    break
                 tried.add(path)
 
         if not pending:
+            if held:
+                return held
             continue
         if learn and not examples:
             for t in listing:
@@ -2476,7 +2496,7 @@ def process_work(folder, root, scan, decode, tried):
                                                 OPENAI_MODEL, call_openai)
             except (FatalApiError, requests.ConnectionError, requests.Timeout) as exc:
                 return pause_after_error(exc, folder.name)
-            except (OSError, ValueError, RefusalError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            except Exception as exc:  # noqa: BLE001 — 요약이 없어도 번역은 된다. 감시 전체를 막지 않는다
                 notify("warn", folder.name, f"작품 요약 생략, 가까운 문맥으로 번역합니다 ({type(exc).__name__})")
 
         for path, job in pending.items():
@@ -2497,6 +2517,8 @@ def process_work(folder, root, scan, decode, tried):
             progress.complete(path)
         if progress.cache_failed:
             notify("warn", folder.name, "번역 진행 기록을 저장하지 못했습니다. 중단하면 일부를 다시 번역할 수 있습니다")
+        if held:
+            return held
     return 0
 
 
