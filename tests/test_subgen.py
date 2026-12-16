@@ -23,6 +23,125 @@ class SrtTest(unittest.TestCase):
     def test_block_without_text_is_skipped(self):
         self.assertEqual(subgen.parse_srt("1\n00:00:01,000 --> 00:00:02,000\n\n"), [])
 
+    def test_number_only_line_is_dialogue(self):
+        text = "1\n00:00:01,000 --> 00:00:02,000\n123\n\n2\n00:00:03,000 --> 00:00:04,000\nend\n"
+        self.assertEqual([r["text"] for r in subgen.parse_srt(text)], ["123", "end"])
+
+    def test_cues_without_blank_line(self):
+        text = "1\n00:00:01,000 --> 00:00:02,000\n一つ目\n2\n00:00:03,000 --> 00:00:04,000\n二つ目\n"
+        self.assertEqual(subgen.parse_srt(text), [{"start": 1.0, "end": 2.0, "text": "一つ目"},
+                                                  {"start": 3.0, "end": 4.0, "text": "二つ目"}])
+
+    def test_blank_line_between_time_and_text(self):
+        text = "1\n00:00:01,000 --> 00:00:02,000\n\nこんにちは\n"
+        self.assertEqual([r["text"] for r in subgen.parse_srt(text)], ["こんにちは"])
+
+
+class RenameMapTest(unittest.TestCase):
+    def test_chain_is_followed(self):
+        self.assertEqual(subgen.follow_renames([("a.wav", "b.wav"), ("b.wav", "b.flac")]),
+                         {"a.wav": "b.flac", "b.wav": "b.flac"})
+
+    def test_undo_points_back_and_drops_same_place(self):
+        moves = [("old.wav", "new.wav"), ("new.wav", "new.flac"), ("new.flac", "old.flac")]
+        self.assertEqual(subgen.follow_renames(moves),
+                         {"old.wav": "old.flac", "new.wav": "old.flac", "new.flac": "old.flac"})
+        self.assertEqual(subgen.follow_renames([("a", "b"), ("b", "a")]), {"b": "a"})
+
+    def test_rename_again_after_undo(self):
+        self.assertEqual(subgen.follow_renames([("a", "b"), ("b", "a"), ("a", "b")]), {"a": "b"})
+
+
+class FakeResponse:
+    def __init__(self, status):
+        self.status_code, self.text = status, "busy"
+
+
+class ServerErrorTest(unittest.TestCase):
+    def test_5xx_is_retried_briefly_then_raised_without_splitting(self):
+        calls = []
+        saved = subgen.requests.post, subgen.time.sleep, subgen.openai_key
+        subgen.requests.post = lambda *a, **k: calls.append(1) or FakeResponse(503)
+        subgen.time.sleep = lambda s: None
+        subgen.openai_key = lambda: "test"
+        try:
+            batch = [{"id": i, "text": f"行{i}"} for i in range(20)]
+            opts = {"source": "Japanese", "style": "", "glossary": {}, "preceding": [], "following": []}
+            with self.assertRaises(subgen.ServerBusyError):
+                subgen.translate_batch(batch, opts, {"left": subgen.SPLIT_BUDGET, "failed": 0})
+        finally:
+            subgen.requests.post, subgen.time.sleep, subgen.openai_key = saved
+        self.assertEqual(len(calls), 3)
+
+
+class WatchTest(unittest.TestCase):
+    def test_empty_audio_is_not_marked_tried(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "w").mkdir()
+            (root / "w" / "a.wav").write_bytes(b"")
+            track = {"path": "w/a.wav", "srt": None, "srtLang": None}
+            saved = subgen.make_subtitle
+            subgen.make_subtitle = lambda *a: self.fail("빈 파일을 받아쓰면 안 된다")
+            try:
+                tried = set()
+                subgen.process_work(root / "w", root, lambda f: ([track],), lambda b: b.decode(), tried)
+            finally:
+                subgen.make_subtitle = saved
+            self.assertEqual(tried, set())
+
+
+def has_ffmpeg():
+    import shutil
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+class FlacTest(unittest.TestCase):
+    def write_wav(self, path, bits):
+        import random
+        import wave
+        rnd = random.Random(bits)
+        top = 2 ** (bits - 1) - 1
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(bits // 8)
+            w.setframerate(44100)
+            w.writeframes(b"".join((rnd.randint(-top // 4, top // 4) | 1).to_bytes(bits // 8, "little", signed=True)
+                                   for _ in range(4410)))
+
+    @unittest.skipUnless(has_ffmpeg(), "ffmpeg 없음")
+    def test_lowest_bit_difference_is_caught(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            for bits, same in ((16, True), (24, True), (32, False)):
+                wav, flac = Path(d) / f"{bits}.wav", Path(d) / f"{bits}.flac"
+                self.write_wav(wav, bits)
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(wav), "-c:a", "flac", str(flac)],
+                               check=True)
+                self.assertEqual(subgen._same_audio(wav, flac), same, bits)
+
+    @unittest.skipUnless(has_ffmpeg(), "ffmpeg 없음")
+    def test_only_16_and_24_bit_are_candidates(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "w"
+            folder.mkdir()
+            tracks = []
+            for bits in (16, 24, 32):
+                self.write_wav(folder / f"{bits}.wav", bits)
+                tracks.append({"path": f"w/{bits}.wav", "srt": None, "srtLang": "ko"})
+            scan = lambda f: (tracks,)
+            saved = subgen.FLAC_AFTER_DAYS
+            try:
+                subgen.FLAC_AFTER_DAYS = 10**6   # 아직 바꿀 때가 아니면 None — 나중에 다시 본다
+                self.assertIsNone(subgen.flac_candidates(folder, root, scan, set()))
+                subgen.FLAC_AFTER_DAYS = 0
+                got = subgen.flac_candidates(folder, root, scan, set())
+            finally:
+                subgen.FLAC_AFTER_DAYS = saved
+            self.assertEqual(sorted(os.path.basename(p) for p in got), ["16.wav", "24.wav"])
+
 
 class NameTest(unittest.TestCase):
     def test_clean_name_removes_characters_windows_forbids(self):

@@ -98,7 +98,7 @@ STEREO_OFF_FLAG = "좌우분리안함.txt"   # 있으면 이 작품은 절대 �
 OVERLAP_SPLIT = 0.03
 
 # 받은 지 일주일 지난 작품의 WAV 를 FLAC 으로 바꿔 용량을 줄인다. FLAC 은 무손실이라 소리는 비트까지 같다.
-# 정수 WAV 만 바꾼다 — FLAC 은 32비트 부동소수점을 담지 못해 float WAV 는 그대로 둔다.
+# 16·24비트 정수 WAV 만 바꾼다 — float WAV 는 FLAC 에 담을 수 없고, 32비트 정수는 FFmpeg 가 24비트로 줄인다.
 FLAC_ON = os.environ.get("ASMR_FLAC", "1") != "0"
 FLAC_AFTER_DAYS = 7
 FLAC_OFF_FLAG = "FLAC변환안함.txt"   # 작품 폴더에 있으면 그 작품은 바꾸지 않는다
@@ -182,6 +182,10 @@ class FatalApiError(Exception):
 
 class RefusalError(Exception):
     pass
+
+
+class ServerBusyError(requests.ConnectionError):
+    """OpenAI 서버가 5xx 를 계속 돌려준다. 연결 끊김처럼 다루어 묶음을 쪼개지 않고 감시를 잠시 쉰다."""
 
 
 class EngineUnavailable(Exception):
@@ -373,16 +377,33 @@ def parse_time(token):
 
 
 def parse_srt(text):
-    rows = []
-    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n")):
-        lines = block.split("\n")
-        for i, line in enumerate(lines):
-            m = TIME_LINE.match(line)
-            if m:
-                body = "\n".join(lines[i + 1:]).strip()
-                if body:
-                    rows.append({"start": parse_time(m.group(1)), "end": parse_time(m.group(2)), "text": body})
-                break
+    """SRT·VTT 를 줄 단위로 읽는다. 재생 화면의 parseSrt(static/index.html)와 같은 규칙 —
+    시간 줄이 대사의 경계이고, 숫자만 있는 줄은 빈 줄 없이 다음 시간 줄 바로 앞에 붙었을 때만 순번으로 보고 뺀다."""
+    rows, cur = [], None
+
+    def flush(before_time):
+        if cur is None:
+            return
+        lines = cur["lines"]
+        if before_time and lines and lines[-1].strip().isdigit():
+            lines = lines[:-1]
+        body = "\n".join(lines).strip()
+        if body:
+            rows.append({"start": cur["start"], "end": cur["end"], "text": body})
+
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        m = TIME_LINE.match(line)
+        if m:
+            flush(True)
+            cur = {"start": parse_time(m.group(1)), "end": parse_time(m.group(2)), "lines": []}
+        elif not line.strip():
+            # 시간 줄과 대사 사이에 빈 줄이 낀 변형 SRT 는 대사가 나올 때까지 이어 읽는다
+            if cur is not None and any(s.strip() for s in cur["lines"]):
+                flush(False)
+                cur = None
+        elif cur is not None:
+            cur["lines"].append(line)
+    flush(False)
     return rows
 
 
@@ -1302,7 +1323,7 @@ def build_refine_prompt(items, opts):
 def call_openai(prompt):
     key = openai_key()
     schema_ok = True
-    attempt = 0
+    attempt = busy = 0
     while True:
         attempt += 1
         body = {
@@ -1326,6 +1347,13 @@ def call_openai(prompt):
             raise RefusalError(f"OpenAI 가 이 묶음을 거절함: {r.text[:200]}")
         if r.status_code in (400, 401, 403, 404, 429):
             raise FatalApiError(f"OpenAI 오류 {r.status_code}: {r.text[:200]}")
+        if r.status_code >= 500:
+            # 서버 쪽 장애는 묶음 내용과 무관하다 — 쪼개 보내면 같은 장애에 요청만 수십 번 늘어난다
+            busy += 1
+            if busy < 3:
+                time.sleep(5 * busy)
+                continue
+            raise ServerBusyError(f"OpenAI 서버 오류 {r.status_code}")
         r.raise_for_status()
         choice = r.json()["choices"][0]
         message = choice.get("message") or {}
@@ -1363,8 +1391,8 @@ def translate_batch(batch, opts, budget, retried=False):
             budget["left"] -= 1
             got.update(translate_batch(missing, opts, budget))
         return got
-    except FatalApiError:
-        raise
+    except (FatalApiError, ServerBusyError):
+        raise   # ServerBusyError 는 call_openai 가 이미 기다리며 다시 보내 봤다
     except (requests.RequestException, RefusalError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
         if isinstance(e, (requests.ConnectionError, requests.Timeout)):
             # 연결 끊김·응답 지연은 배치 문제가 아니다. 한 번 더 해 보고 그래도 안 되면 위로 올려 보낸다 —
@@ -1761,6 +1789,22 @@ def read_name_log():
     return {"runs": data.get("runs", []), "skip": data.get("skip", []), "checked": data.get("checked", {})}
 
 
+_peeked = [None, None]   # (파일 크기·수정 시각, 해석한 기록)
+
+
+def peek_name_log():
+    """읽기만 할 때 쓰는 이름 기록. 파일이 그대로면 다시 해석하지 않는다 — 감시 한 바퀴에 작품 수만큼 불린다.
+    돌려준 값은 고치지 않는다 (고칠 때는 read_name_log)."""
+    try:
+        st = name_log_file().stat()
+        stamp = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        stamp = None
+    if stamp is None or _peeked[0] != stamp:
+        _peeked[:] = [stamp, read_name_log()]
+    return _peeked[1]
+
+
 def write_name_log(log):
     f = name_log_file()
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -1788,26 +1832,29 @@ def work_key(name):
     return m.group(0).upper() if m else name
 
 
-def follow_renames(moved):
-    """여러 번 바뀐 경로는 마지막 경로로 잇는다."""
-    out = {}
-    for start, path in moved.items():
-        seen = {start}
-        while path in moved and path not in seen:
-            seen.add(path)
-            path = moved[path]
-        out[start] = path
-    return out
+def follow_renames(moves):
+    """(옛 경로, 새 경로) 를 일어난 순서대로 이어 '처음 경로 → 지금 경로' 표를 만든다.
+    되돌리기로 A→B→A 처럼 제자리에 돌아온 경로는 뺀다 — 앱이 같은 자리로 옮기면서 이어듣기 기록을 지우지 않게."""
+    now, came = {}, {}   # 처음 경로 → 지금 경로, 지금 경로 → 그리로 온 처음 경로들
+    for a, b in moves:
+        if a == b:
+            continue
+        starts = came.pop(a, set())
+        if a not in now:
+            starts.add(a)   # 지금 a 에 있는 파일 자신 (예전에 a 에서 떠난 파일과는 다르다)
+        for s in starts:
+            now[s] = b
+        came.setdefault(b, set()).update(starts)
+    return {s: p for s, p in now.items() if s != p}
 
 
 def rename_map():
     """앱이 재생 기록·즐겨찾기를 새 경로로 옮길 때 쓴다."""
-    files, works = {}, {}
+    files, works = [], []
     for run in read_name_log()["runs"]:
         # files 가 빠진 기록 하나 때문에 목록 전체가 오류 나지 않게 — 그런 기록은 ops 로 대신한다
-        files.update(run.get("files") or dict(run.get("ops") or []))
-        if run["old"] != run["new"]:
-            works[run["old"]] = run["new"]
+        files += (run.get("files") or dict(run.get("ops") or [])).items()
+        works.append((run["old"], run["new"]))
     return {"files": follow_renames(files), "works": follow_renames(works)}
 
 
@@ -1959,7 +2006,8 @@ def undo_names(root, key):
     count, missing, error = 0, [], None
     try:
         # FLAC 변환 기록은 되돌리지 않는다 — 내용이 FLAC 인 파일에 .wav 이름을 붙이게 된다
-        for run in reversed([r for r in log["runs"] if r["key"] == key and r.get("kind") != "flac"]):
+        for run in reversed([r for r in log["runs"] if r["key"] == key and r.get("kind") not in ("flac", "undo")]):
+            files = run.get("files") or dict(run["ops"])
             while run["ops"]:
                 old, new = run["ops"][-1]
                 src, dst = root / new, root / old
@@ -1983,6 +2031,16 @@ def undo_names(root, key):
                     return count, missing, error
                 run["ops"].pop()
             log["runs"].remove(run)
+            # 되돌린 이동도 남긴다 — 바뀐 이름으로 저장된 이어듣기·즐겨찾기가 원래 이름을 따라오게
+            back = {}
+            for old, new in files.items():
+                if old.lower().endswith(".wav") and not (root / old).exists() \
+                        and (root / old).with_suffix(".flac").exists():
+                    flac = lambda p: Path(p).with_suffix(".flac").as_posix()
+                    old, new = flac(old), flac(new)   # 이름 번역 뒤에 FLAC 으로 바뀐 파일
+                back[new] = old
+            log["runs"].append({"key": key, "kind": "undo", "old": run["new"], "new": run["old"],
+                                "time": time.time(), "ops": [], "files": back})
         return count, missing, None
     finally:
         write_name_log(log)
@@ -2066,11 +2124,26 @@ def audio_envelope(path):
     if not ffmpeg or not HAS_NUMPY:
         return None
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    raw = subprocess.run([ffmpeg, "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
-                         capture_output=True, creationflags=flags).stdout
-    x = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
-    n = len(x) // 80
-    return np.abs(x[:n * 80]).reshape(n, 80).mean(axis=1)
+    # 1분씩 읽어 줄인다 — 한 번에 받으면 한 시간짜리 트랙에서 중간 배열이 수백 MB 까지 커진다
+    proc = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "8000",
+                             "-f", "s16le", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+    step = 80 * 2   # 0.01초 = 80샘플 × 2바이트
+    parts, rest = [], b""
+    try:
+        while True:
+            buf = proc.stdout.read(step * 6000)
+            if not buf:
+                break
+            buf = rest + buf
+            cut = len(buf) // step * step
+            rest = buf[cut:]
+            if cut:
+                x = np.frombuffer(buf[:cut], dtype=np.int16).astype(np.float32)
+                parts.append(np.abs(x).reshape(-1, 80).mean(axis=1))
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
 
 
 def offset_at(a, b, at):
@@ -2180,6 +2253,11 @@ def process_work(folder, root, scan, decode, tried):
             audio = root / path
             if (path in primary) != secondary or path in tried or not needs_subtitle(track, audio):
                 continue
+            try:
+                if audio.stat().st_size == 0:
+                    continue   # 아직 받는 중이거나 깨진 파일 — 시도 기록에 넣지 않아 내용이 차면 다시 본다
+            except OSError:
+                continue
             donor = korean_donor(track, tracks, primary)
             if secondary and not donor:
                 continue   # 우선 판의 자막을 기다린다 — 다른 판에는 요금을 쓰지 않는다
@@ -2223,7 +2301,7 @@ def remember_checked(folder, root, signature):
 
 def translate_names(folder, root, sig, tried, signature):
     key = f"names:{folder.name}:{sig}"
-    log_state = read_name_log()
+    log_state = peek_name_log()
     if (not NAMES_ON or key in tried or work_key(folder.name) in log_state["skip"]
             or log_state["checked"].get(work_key(folder.name)) == list(sig)):
         return 0
@@ -2236,6 +2314,10 @@ def translate_names(folder, root, sig, tried, signature):
         tried.discard(key)
         notify("error", folder.name, f"API 오류로 자동 생성을 {PAUSE_ON_API_ERROR // 60}분간 멈춥니다: {e}")
         return PAUSE_ON_API_ERROR
+    except (requests.ConnectionError, requests.Timeout) as e:
+        tried.discard(key)   # 연결·서버 장애는 다시 해 볼 일이다
+        notify("error", folder.name, f"네트워크 오류로 자동 생성을 {PAUSE_ON_NETWORK_ERROR // 60}분간 멈춥니다: {e}")
+        return PAUSE_ON_NETWORK_ERROR
     except Exception as e:  # noqa: BLE001 — 이름 번역 실패로 감시가 멈추면 안 된다
         notify("error", folder.name, f"이름 번역 실패: {e}")
         return 0
@@ -2256,7 +2338,8 @@ def sweep(root, scan, signature, decode, seen, tried):
         sig = signature(folder)
         stable = seen.get(folder.name) == sig
         seen[folder.name] = sig
-        if stable:
+        # 브라우저는 받는 동안 최종 이름의 빈 파일과 .crswap 을 두고, 끝날 때 한꺼번에 바꾼다 — 그 사이엔 폴더가 멈춰 보인다
+        if stable and not downloading(folder):
             pause = process_work(folder, root, scan, decode, tried)
             if pause:
                 return pause
@@ -2267,47 +2350,67 @@ def sweep(root, scan, signature, decode, seen, tried):
 
 
 # ── 오래된 작품 FLAC 변환 ────────────────────────────────────────────
-def _probe_codec(path):
+# FFmpeg 의 FLAC 인코더는 32비트 정수를 24비트로 줄여 저장한다 — 16·24비트만 비트까지 그대로 담긴다
+FLAC_SAFE_CODECS = ("pcm_s16le", "pcm_s24le")
+
+
+def _probe_codec(path, entries="codec_name"):
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return ""
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
-        return subprocess.run([ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
-                               "-of", "default=nw=1:nk=1", str(path)],
+        return subprocess.run([ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", f"stream={entries}",
+                               "-of", "csv=p=0", str(path)],
                               capture_output=True, text=True, timeout=60, creationflags=flags).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
 
 
 def _audio_md5(path):
-    """디코딩한 오디오 데이터의 MD5. WAV 와 FLAC 이 소리까지 같은지 비교하는 데 쓴다."""
+    """디코딩한 오디오 데이터의 MD5. WAV 와 FLAC 이 소리까지 같은지 비교하는 데 쓴다.
+    -f md5 는 따로 정하지 않으면 16비트로 줄여 계산해 그 아래 비트의 차이를 놓친다 — 32비트로 풀어 비교한다"""
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    r = subprocess.run([shutil.which("ffmpeg"), "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a", "-f", "md5", "-"],
-                       capture_output=True, text=True, creationflags=flags)
+    try:
+        r = subprocess.run([shutil.which("ffmpeg"), "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a",
+                            "-c:a", "pcm_s32le", "-f", "md5", "-"],
+                           capture_output=True, text=True, timeout=1800, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def _same_audio(wav, flac):
+    """샘플 값과 함께 스트림 수·샘플레이트·채널 수까지 같은지."""
+    want = _audio_md5(wav)
+    shape = lambda p: _probe_codec(p, "sample_rate,channels")
+    return bool(want) and want == _audio_md5(flac) and bool(shape(wav)) and shape(wav) == shape(flac)
+
+
 def flac_candidates(folder, root, scan, tried):
-    """FLAC 으로 바꿀 정수 WAV 목록. 아직 바꿀 때가 아니면 빈 목록."""
+    """FLAC 으로 바꿀 정수 WAV 목록. 바꿀 게 없으면 빈 목록, 아직 바꿀 때가 아니면 None (시간이 지나면 다시 본다)."""
     if (folder / FLAC_OFF_FLAG).is_file():
         return []
     try:
         if time.time() - folder.stat().st_ctime < FLAC_AFTER_DAYS * 86400:   # Windows: 폴더를 넣은 시각
-            return []
+            return None
     except OSError:
-        return []
+        return None
     tracks = scan(folder)[0]
     # 자막을 아직 만들 트랙이 남았으면 기다린다 — 받아쓰는 중인 파일이 사라지지 않게
     if stt_ready() and openai_key() and any(
             t["path"] not in tried and needs_subtitle(t, root / t["path"]) for t in tracks):
-        return []
-    out = []
+        return None
+    out, later = [], False
     for t in tracks:
         p = root / t["path"]
-        if p.suffix.lower() == ".wav" and not recently_played(t["path"]) and _probe_codec(p).startswith("pcm_s"):
+        if p.suffix.lower() != ".wav" or _probe_codec(p) not in FLAC_SAFE_CODECS:
+            continue
+        if recently_played(t["path"]):
+            later = True
+        else:
             out.append(p)
-    return out
+    return out or (None if later else [])
 
 
 def convert_to_flac(folder, root, wavs):
@@ -2325,8 +2428,7 @@ def convert_to_flac(folder, root, wavs):
         r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-map", "0:a",
                             "-c:a", "flac", "-compression_level", "8", "-f", "flac", str(tmp)],
                            capture_output=True, creationflags=flags)
-        want = _audio_md5(wav)
-        if r.returncode or not want or want != _audio_md5(tmp):
+        if r.returncode or not _same_audio(wav, tmp):
             tmp.unlink(missing_ok=True)
             problems.append(f"FLAC 변환 결과가 원본과 달라 WAV 를 그대로 둠: {wav.name}")
             continue
@@ -2357,14 +2459,18 @@ def flac_sweep(root, scan, signature, tried, checked):
         if checked.get(folder.name) == sig:
             continue   # 이 상태로 이미 확인했다 (float WAV 만 남은 작품 등)
         wavs = flac_candidates(folder, root, scan, tried)
+        if wavs is None:
+            continue   # 아직 일주일이 안 됐거나 최근 재생 중 — 다음 회차에 다시 본다
         if not wavs:
             checked[folder.name] = sig
             continue
         count, saved, problems = convert_to_flac(folder, root, wavs)
-        if count:
-            log(f"FLAC 변환 {count}개, {saved / 2**30:.1f}GB 줄임: {folder.name}")
         for p in problems:
             notify("warn", folder.name, p)
+        if not count:
+            checked[folder.name] = sig   # 하나도 못 바꾼 작품이 매번 맨 앞에서 다른 작품을 막지 않게
+            continue
+        log(f"FLAC 변환 {count}개, {saved / 2**30:.1f}GB 줄임: {folder.name}")
         return
 
 
