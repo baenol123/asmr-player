@@ -92,6 +92,7 @@ VOCAL_WORDS = {"はい", "はーい", "うん", "ううん", "うーん", "ふ�
 VOCAL_WORD_RUN = re.compile("(?:" + "|".join(sorted(VOCAL_WORDS, key=len, reverse=True)) + ")+")   # 'うんうんうん'
 
 CHUNK_SECONDS = 600            # 10분 단위로 잘라 전송
+MIN_CHUNK_SECONDS = 1.0        # 이보다 짧은 끝 조각은 보내지 않는다
 # 두 사람이 양쪽 귀에서 동시에 말하는 트랙은 좌우 채널을 따로 받아쓴다 — 섞인 채로 보내면 대사가
 # 뭉치거나 잘못 들린다. 받아쓰기 요금은 두 배. 보통은 오디오를 보고 자동으로 정하고(OVERLAP_SPLIT),
 # 작품 폴더의 빈 파일로 강제할 수 있다.
@@ -583,6 +584,10 @@ def extract_chunks(audio, folder, channel=None, direct=True):
     chunks = sorted(Path(folder).glob(f"{name}_*.mp3"))
     if r.returncode or not chunks:
         raise RuntimeError("오디오를 변환하지 못했습니다: " + r.stderr.decode("utf-8", "replace")[-200:])
+    # 10분의 배수보다 조금 긴 트랙은 1초도 안 되는 끝 조각이 생긴다. 엔진들이 이 조각을 거부해
+    # 트랙 전체가 실패하므로 뺀다 (보통 끝의 무음이다)
+    if len(chunks) > 1 and (audio_seconds(chunks[-1]) or MIN_CHUNK_SECONDS) < MIN_CHUNK_SECONDS:
+        chunks.pop()
     return [(p, i * CHUNK_SECONDS) for i, p in enumerate(chunks)]
 
 
