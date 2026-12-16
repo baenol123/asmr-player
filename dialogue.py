@@ -162,7 +162,9 @@ NEGATION_KO = re.compile(r"않|안|못|없|말|마|금지|아니")
 
 def suspicious(item, korean):
     src = item["text"]
-    return (item.get("score", 100) < 85 or digits(src) != digits(korean)
+    # 받아쓰기 대조 점수는 보지 않는다 — 원문이 불확실한 건 번역 검수로 고칠 수 없고(재확인이 맡는다),
+    # ASMR 은 속삭임이 많아 85점 미만이 흔해 거의 모든 묶음이 검수로 갔다
+    return (digits(src) != digits(korean)
             or bool(re.search(r"[ぁ-ヿ]", korean))
             # 부정문은 흔하다 — 원문에만 부정이 있고 번역에 부정 표현이 하나도 없을 때만 본다
             or bool(NEGATION_SRC.search(src)) and not NEGATION_KO.search(korean)
