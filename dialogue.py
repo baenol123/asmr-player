@@ -156,11 +156,16 @@ def digits(text):
     return re.findall(r"\d+", text)
 
 
+NEGATION_SRC = re.compile(r"ない|ません|なくて|禁止|不可以|不能")
+NEGATION_KO = re.compile(r"않|안|못|없|말|마|금지|아니")
+
+
 def suspicious(item, korean):
     src = item["text"]
     return (item.get("score", 100) < 85 or digits(src) != digits(korean)
             or bool(re.search(r"[ぁ-ヿ]", korean))
-            or bool(re.search(r"ない|ません|なくて|禁止|不可以|不能", src))
+            # 부정문은 흔하다 — 원문에만 부정이 있고 번역에 부정 표현이 하나도 없을 때만 본다
+            or bool(NEGATION_SRC.search(src)) and not NEGATION_KO.search(korean)
             or not re.search(r"[가-힣]", korean) and bool(re.search(r"[ぁ-ヿ一-鿿]", src))
             or len(korean) > max(30, len(src) * 3)
             or len(src) > 12 and len(korean) * 4 < len(src))

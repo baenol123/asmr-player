@@ -42,13 +42,15 @@ class SpeechTest(unittest.TestCase):
         chunks = [[cue("おはよう", 599), cue("はい", 601)],
                   [cue("おはよう", 599.1), cue("はい", 601.1), cue("はい", 602.5)]]
         self.assertEqual([x["text"] for x in speech.stitch(chunks)], ["おはよう", "はい", "はい"])
-        seq = [cue("まだです", t) for t in (1, 3, 5, 7)]
-        self.assertEqual(sg.filter_hallucinations(seq, energy=[100] * 850), seq)
-        self.assertEqual(len(sg.filter_hallucinations(seq, energy=[0] * 850)), 2)
+        # MAI 도 같은 시각에 들은 반복만 살린다. 배경음만으로는 근거가 되지 않는다
+        heard = [cue("まだです", t, score=90) for t in (1, 3, 5, 7)]
+        self.assertEqual(sg.filter_hallucinations(heard), heard)
+        self.assertEqual(len(sg.filter_hallucinations([cue("まだです", t) for t in (1, 3, 5, 7)])), 2)
 
-    def test_different_speakers_keep_their_replies(self):
-        turns = [dict(cue("はい"), speaker=0), dict(cue("はい、分かりました"), speaker=1)]
-        self.assertEqual(len(sg.tidy_timing(turns)), 2)
+    def test_bleed_fragment_from_other_channel_is_merged(self):
+        # 반대쪽 채널로 새어 든 소리의 조각은 화자가 달라도 한 줄로 합친다
+        turns = [dict(cue("はい、分かりました"), speaker=0), dict(cue("分かりました", 1.1), speaker=1)]
+        self.assertEqual(len(sg.tidy_timing(turns)), 1)
 
 
 class TranslationTest(unittest.TestCase):

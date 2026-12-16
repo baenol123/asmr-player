@@ -477,7 +477,7 @@ def group_words(words, offset):
     return [{**b, "start": offset + b["start"], "end": offset + b["end"], "text": b["text"].strip()} for b in blocks]
 
 
-def filter_hallucinations(blocks, energy=None):
+def filter_hallucinations(blocks):
     kept, prev, repeat = [], None, 0
     for b in blocks:
         text = b["text"]
@@ -485,15 +485,10 @@ def filter_hallucinations(blocks, energy=None):
             continue
         if text == prev:
             repeat += 1
-            if repeat >= MAX_REPEAT:
-                # 시각이 구별되고 실제 소리나 다른 엔진의 근거가 있으면 반복 대사를 살린다.
-                start, end = int(b["start"] * ENVELOPE_RATE), int(b["end"] * ENVELOPE_RATE)
-                sound = None if energy is None else energy[start:end]
-                silent = sound is not None and len(sound) and max(sound) <= 1
-                if silent or b["start"] < kept[-1]["end"] - 0.05:
-                    continue
-                if b.get("score", 0) < 60 and (sound is None or not len(sound)):
-                    continue
+            # 같은 줄이 MAX_REPEAT 번을 넘으면 지어낸 반복으로 본다. MAI 도 같은 시각에 같은 말을 들었고
+            # 앞 줄과 시각이 겹치지 않을 때만 살린다 — 음량으로는 가릴 수 없다(ASMR 은 배경음이 늘 있다)
+            if repeat >= MAX_REPEAT and (b.get("score", 0) < 80 or b["start"] < kept[-1]["end"] - 0.05):
+                continue
         else:
             prev, repeat = text, 0
         kept.append(b)
@@ -526,9 +521,7 @@ def drop_vocal_noise(blocks, name=""):
 
 
 def clean_transcript(blocks, audio, channel=None):
-    blocks = drop_vocal_noise(blocks, audio.name)
-    repeated = any(a["text"] == b["text"] == c["text"] for a, b, c in zip(blocks, blocks[1:], blocks[2:]))
-    return filter_hallucinations(blocks, audio_envelope(audio, channel) if repeated else None)
+    return filter_hallucinations(drop_vocal_noise(blocks, audio.name))
 
 
 def blocks_to_rows(blocks):
@@ -1119,8 +1112,6 @@ def tidy_timing(blocks):
         dup = None
         for k in range(len(kept) - 1, -1, -1):
             o = kept[k]
-            if b.get("speaker") is not None and o.get("speaker") is not None and b["speaker"] != o["speaker"]:
-                continue
             if o["start"] < b["start"] - DUP_REACH:
                 break
             short, long_ = sorted((_dup_key(o["text"]), key), key=len)
