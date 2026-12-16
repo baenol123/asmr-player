@@ -96,6 +96,26 @@ def has_ffmpeg():
     return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
+class ChunkTest(unittest.TestCase):
+    @unittest.skipUnless(has_ffmpeg(), "ffmpeg 없음")
+    def test_tiny_last_chunk_is_dropped(self):
+        import subprocess
+        saved = subgen.CHUNK_SECONDS
+        with tempfile.TemporaryDirectory() as d:
+            audio = Path(d) / "a.wav"
+            # 2.3초짜리를 1초 단위로 자르면 0.3초 끝 조각이 생긴다
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=2.3", str(audio)],
+                           check=True)
+            out = Path(d) / "out"
+            out.mkdir()
+            try:
+                subgen.CHUNK_SECONDS = 1
+                chunks = subgen.extract_chunks(audio, out, direct=False)
+            finally:
+                subgen.CHUNK_SECONDS = saved
+        self.assertEqual([start for _, start in chunks], [0, 1])
+
+
 class FlacTest(unittest.TestCase):
     def write_wav(self, path, bits):
         import random
