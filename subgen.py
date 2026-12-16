@@ -586,7 +586,8 @@ def extract_chunks(audio, folder, channel=None, direct=True):
         raise RuntimeError("오디오를 변환하지 못했습니다: " + r.stderr.decode("utf-8", "replace")[-200:])
     # 10분의 배수보다 조금 긴 트랙은 1초도 안 되는 끝 조각이 생긴다. 엔진들이 이 조각을 거부해
     # 트랙 전체가 실패하므로 뺀다 (보통 끝의 무음이다)
-    if len(chunks) > 1 and (audio_seconds(chunks[-1]) or MIN_CHUNK_SECONDS) < MIN_CHUNK_SECONDS:
+    # 길이는 크기로 본다 — 이런 조각은 ffprobe 도 길이를 읽지 못한다 (48kbps = 초당 6KB)
+    if len(chunks) > 1 and chunks[-1].stat().st_size < 48000 // 8 * MIN_CHUNK_SECONDS:
         chunks.pop()
     return [(p, i * CHUNK_SECONDS) for i, p in enumerate(chunks)]
 
