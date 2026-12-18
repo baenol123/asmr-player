@@ -244,6 +244,15 @@ class VocalNoiseTest(unittest.TestCase):
                   {"start": 2.0, "end": 3.0, "text": "準備です", "speaker": 1}]
         self.assertEqual(subgen.drop_vocal_noise(blocks), [blocks[0], blocks[2]])
 
+    def test_drops_chant_only_lines(self):
+        for text in ["しこしこしこしこ", "- シコシコシコシコ。", "しこっ、しこっ", "シコシコッ♪", "しこ"]:
+            self.assertTrue(subgen.is_chant(text), text)
+        for text in ["しこしこ、もっと速く", "シコシコという声を聞くだけで", "はい", ""]:
+            self.assertFalse(subgen.is_chant(text), text)
+        blocks = [{"start": 0.0, "end": 1.0, "text": "しこしこしこ", "speaker": 0},
+                  {"start": 1.0, "end": 2.0, "text": "しこしこ、もっと速く", "speaker": 1}]
+        self.assertEqual(subgen.drop_vocal_noise(blocks), [blocks[1]])
+
 
 if __name__ == "__main__":
     unittest.main()

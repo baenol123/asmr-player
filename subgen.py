@@ -86,6 +86,9 @@ VOCAL_KANA = set("あぁいぃうぅえぇおぉんっはひふへほゃゅょ�
 VOCAL_WORDS = {"はい", "はーい", "うん", "ううん", "うーん", "ふん", "ふーん", "へえ", "へー", "へぇ", "ほう", "ほー",
                "おい", "いい", "いえ", "いいえ", "あーあ", "え", "えっ", "えー", "ええ", "えい", "えいっ", "うえ", "うえー"}
 VOCAL_WORD_RUN = re.compile("(?:" + "|".join(sorted(VOCAL_WORDS, key=len, reverse=True)) + ")+")   # 'うんうんうん'
+# 'しこしこしこ'·'シコシコッ' 처럼 구호만 있는 줄도 뺀다. 들으면 아는 말이라 자막이 화면만 채운다
+DROP_CHANTS = os.environ.get("KEEP_CHANTS", "") == ""
+CHANT = re.compile(r"(?:[しシ][こコ][っッー]?)+")
 
 CHUNK_SECONDS = 600            # 10분 단위로 잘라 전송
 MIN_CHUNK_SECONDS = 1.0        # 이보다 짧은 끝 조각은 보내지 않는다
@@ -485,7 +488,24 @@ def is_vocal_noise(text):
     return bool(parts)
 
 
+def is_chant(text):
+    """'しこしこしこ' 같은 구호만 있는 줄인가. 들으면 알아서 자막으로 두지 않는다. 말이 섞인 줄은 대사로 본다."""
+    t = unicodedata.normalize("NFKC", re.sub(r"^\s*-\s*", "", text)).strip()
+    parts = [p for p in re.split(r"[\s、。，,.!！…・♡♥〜~♪]+", t) if p]
+    return bool(parts) and all(CHANT.fullmatch(p) for p in parts)
+
+
+def drop_chants(blocks, name=""):
+    if not DROP_CHANTS:
+        return blocks
+    kept = [b for b in blocks if not is_chant(b["text"])]
+    if len(kept) < len(blocks):
+        log(f"시코시코 구호만 있는 줄 {len(blocks) - len(kept)}개를 뺌: {name}")
+    return kept
+
+
 def drop_vocal_noise(blocks, name=""):
+    blocks = drop_chants(blocks, name)
     if not DROP_VOCAL_NOISE:
         return blocks
     kept = [b for b in blocks if not is_vocal_noise(b["text"])]
@@ -2120,7 +2140,8 @@ def make_subtitle(audio, source, source_lang, work, decode):
     # 받아쓰기는 끝났는데 AI 교정은 아직이라는 표시. 오디오와 같은 이름이라 이름 번역 때 같이 옮겨진다
     marker = audio.with_name(audio.stem + UNREFINED_SUFFIX)
     if source:
-        rows = parse_srt(decode(source.read_bytes()))
+        # 예전에 받아쓴 자막·작품에 든 자막에서도 구호 줄은 번역하지 않는다 (원문 파일은 그대로 둔다)
+        rows = drop_chants(parse_srt(decode(source.read_bytes())), audio.name)
         refine = bool(rows) and marker.is_file()
     else:
         stereo, why = stereo_split_on(work, audio)
