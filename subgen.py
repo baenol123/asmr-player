@@ -55,6 +55,12 @@ ELEVENLABS_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "scribe_v3")
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna")
+# 번역은 Codex 앱(ChatGPT 요금제)의 Sol 로 한다. 한도·로그인·설치 문제나 실패한 묶음은 OPENAI_MODEL(API)로 넘긴다.
+# 일본어 교정·제목 번역은 Codex 사용량을 아끼려고 API 그대로 둔다. USE_SOL=0 이면 번역도 API 로만 한다
+SOL_MODEL = os.environ.get("SOL_MODEL", "gpt-6.2-sol")
+USE_SOL = os.environ.get("USE_SOL", "1") != "0"
+SOL_BATCH_SIZE = 60            # codex 는 부를 때마다 기본 지시문(약 2만 토큰)이 붙어 크게 묶어 보낸다
+SOL_TIMEOUT = 900
 ASTRA_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
 ASTRA_TIMEOUT = 1800
 ASTRA_PARALLEL = 2             # Astra 는 10분 조각에 2~3분 걸려 두 조각씩 함께 보낸다
@@ -64,8 +70,12 @@ ENGINE_FILE = "받아쓰기엔진.txt"
 DEFAULT_ENGINES = ("astra", "mai")
 ENGINE_ALIASES = {"astra": "astra", "gpt": "astra", "mai": "mai", "elevenlabs": "elevenlabs",
                   "scribe": "elevenlabs", "일레븐랩스": "elevenlabs"}
-ENGINE_LABELS = {"astra": f"{ASTRA_MODEL}(Codex)", "mai": "MAI-Transcribe 2.5", "elevenlabs": "ElevenLabs Scribe"}
+ENGINE_LABELS = {"astra": f"{ASTRA_MODEL}(Codex)", "mai": "MAI-Transcribe 2.5", "elevenlabs": "ElevenLabs Scribe",
+                 "sol": f"{SOL_MODEL}(Codex)"}
 ENGINE_COOLDOWN = 3600         # 한도·로그인·잔액 문제로 못 쓴 엔진은 이만큼 건너뛴다
+# codex 오류 중 다시 해도 소용없는 것 (한도·로그인·모델 없음)
+CODEX_UNAVAILABLE = re.compile(r"usage.?limit|rate.?limit|quota|log ?in|unauthori|401|403|not supported|"
+                               r"model_not|accessible_catalog", re.I)
 # Astra 가 빠뜨린 대사 찾기. MAI 줄이 들어갈 시각에 Astra 줄이 없고(FILL_PAD 안쪽), 앞뒤 FILL_REACH 초의 Astra
 # 글자로 그 줄의 절반도 못 맞추면 빠진 것으로 본다. 샘플 103분에서 멀쩡한 곳에 끼운 줄 0, 문장째 빠뜨린
 # 센 대사는 81% 를 되살렸다. MAI 가 'しこ'를 '思考'로 듣는 식의 차이는 Astra 줄이 그 자리에 있어 걸러진다
@@ -660,7 +670,7 @@ def engine_ready(name):
     until, _ = _engine_off.get(name, (0, ""))
     if time.time() < until:
         return False
-    if name == "astra":
+    if name in ("astra", "sol"):
         return bool(codex_exe())
     if name == "mai":
         return bool(openrouter_key())
@@ -751,8 +761,7 @@ def astra_chunk(path, offset, keyterms=()):
         if text.strip():
             break
         err = " ".join(l.strip() for l in (p.stdout + p.stderr).splitlines() if "error" in l.lower())[-300:]
-        if re.search(r"usage.?limit|rate.?limit|quota|log ?in|unauthori|401|403|not supported|"
-                     r"model_not|accessible_catalog", err, re.I):
+        if CODEX_UNAVAILABLE.search(err):
             raise EngineUnavailable(err or f"codex 종료 코드 {p.returncode}")
         if attempt == 1 and p.returncode:
             # codex.exe 가 답 없이 비정상 종료하면 한 번 더 해 본다 — 곧장 MAI 로 넘기면 그 조각 품질이 떨어진다
@@ -779,6 +788,55 @@ def astra_chunk(path, offset, keyterms=()):
         if t:
             blocks.append({"start": offset + s, "end": offset + max(e, s + 0.1), "text": t, "speaker": None})
     return sorted(blocks, key=lambda b: b["start"])
+
+
+def sol_json(prompt, schema):
+    """Codex CLI 로 Sol 에게 묻고 JSON 답을 받는다. 지시문은 길어 명령줄 대신 표준 입력으로 보낸다.
+    한도·로그인 문제면 EngineUnavailable, JSON 을 주지 않으면 RefusalError."""
+    exe = codex_exe()
+    if not exe:
+        raise EngineUnavailable("Codex 앱을 찾지 못했습니다")
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    with tempfile.TemporaryDirectory() as d:
+        shape, last = Path(d) / "schema.json", Path(d) / "last.txt"
+        shape.write_text(json.dumps(schema), encoding="utf-8")
+        try:
+            p = subprocess.run([exe, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-C", d,
+                                "-m", SOL_MODEL, "-c", 'model_reasoning_effort="low"', *codex_quiet_args(),
+                                "--output-schema", str(shape), "-o", str(last), "-"],
+                               input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=SOL_TIMEOUT, creationflags=flags)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Sol 이 {SOL_TIMEOUT // 60}분 안에 끝내지 못했습니다")
+        text = last.read_text(encoding="utf-8", errors="replace") if last.is_file() else ""
+    if not text.strip():
+        err = " ".join(l.strip() for l in (p.stdout + p.stderr).splitlines() if "error" in l.lower())[-300:]
+        if CODEX_UNAVAILABLE.search(err):
+            raise EngineUnavailable(err or f"codex 종료 코드 {p.returncode}")
+        raise RuntimeError(f"Sol 응답이 없습니다 (종료 코드 {p.returncode}): {err}")
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        if m:
+            return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        pass
+    raise RefusalError(text.strip()[:200])
+
+
+def translator_label():
+    return (f"{ENGINE_LABELS['sol']} → {OPENAI_MODEL}" if USE_SOL and engine_ready("sol") else OPENAI_MODEL)
+
+
+def call_translator(prompt):
+    """번역 한 묶음. Sol(Codex)을 못 쓰거나 이 묶음을 못 하면 API(OPENAI_MODEL)로 한다."""
+    if USE_SOL and engine_ready("sol"):
+        try:
+            return sol_json(prompt, TRANSLATION_SCHEMA)
+        except EngineUnavailable as e:
+            engine_off("sol", e)
+        except (RefusalError, RuntimeError, OSError) as e:
+            log(f"{ENGINE_LABELS['sol']} 가 이 묶음을 번역하지 못해 {OPENAI_MODEL} 로 번역합니다: {str(e)[:120]}")
+    return call_openai(prompt)
 
 
 def mai_chunk(path, offset):
@@ -1436,7 +1494,8 @@ def translate_batch(batch, opts, budget, retried=False):
     try:
         refine = opts.get("refine")
         build = build_name_prompt if opts.get("names") else build_refine_prompt if refine else build_prompt
-        parsed = call_openai(build(batch, opts))
+        # 대사 번역만 Sol 로 한다. 교정·제목은 API
+        parsed = (call_openai if refine or opts.get("names") else call_translator)(build(batch, opts))
         ids = {b["id"] for b in batch}
         got = {t["id"]: t["translation"].strip() for t in parsed.get("translations") or []
                if t.get("id") in ids and isinstance(t.get("translation"), str) and t["translation"].strip()}
@@ -1511,8 +1570,9 @@ def translate_rows(rows, work, source_lang):
     corrections = load_pairs(work, "교정치환.txt")
     budget = {"left": SPLIT_BUDGET, "failed": 0}
     done = {}
-    for offset in range(0, len(items), BATCH_SIZE):
-        batch = items[offset:offset + BATCH_SIZE]
+    size = SOL_BATCH_SIZE if USE_SOL and engine_ready("sol") else BATCH_SIZE
+    for offset in range(0, len(items), size):
+        batch = items[offset:offset + size]
         last = offset + len(batch)
         opts = {"source": source_lang, "style": style, "glossary": glossary,
                 "preceding": [b["text"] for b in items[max(0, offset - CONTEXT_WINDOW):offset]],

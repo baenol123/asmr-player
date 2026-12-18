@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import subgen  # noqa: E402
@@ -67,11 +68,48 @@ class ServerErrorTest(unittest.TestCase):
         try:
             batch = [{"id": i, "text": f"行{i}"} for i in range(20)]
             opts = {"source": "Japanese", "style": "", "glossary": {}, "preceding": [], "following": []}
-            with self.assertRaises(subgen.ServerBusyError):
+            with patch.object(subgen, "USE_SOL", False), self.assertRaises(subgen.ServerBusyError):
                 subgen.translate_batch(batch, opts, {"left": subgen.SPLIT_BUDGET, "failed": 0})
         finally:
             subgen.requests.post, subgen.time.sleep, subgen.openai_key = saved
         self.assertEqual(len(calls), 3)
+
+
+class SolTranslateTest(unittest.TestCase):
+    def setUp(self):
+        subgen._engine_off.pop("sol", None)
+        self.addCleanup(subgen._engine_off.pop, "sol", None)
+
+    def test_sol_answer_is_used_without_api(self):
+        with patch.object(subgen, "codex_exe", return_value="codex"), \
+                patch.object(subgen, "sol_json", return_value={"translations": []}) as sol, \
+                patch.object(subgen, "call_openai") as api:
+            self.assertEqual(subgen.call_translator("p"), {"translations": []})
+        sol.assert_called_once()
+        api.assert_not_called()
+
+    def test_failed_batch_goes_to_api_and_limit_pauses_sol(self):
+        with patch.object(subgen, "codex_exe", return_value="codex"), \
+                patch.object(subgen, "notify"), \
+                patch.object(subgen, "call_openai", return_value={"translations": []}) as api:
+            with patch.object(subgen, "sol_json", side_effect=subgen.RefusalError("no")):
+                subgen.call_translator("p")
+            self.assertTrue(subgen.engine_ready("sol"))   # 한 묶음 실패로는 멈추지 않는다
+            with patch.object(subgen, "sol_json", side_effect=subgen.EngineUnavailable("usage limit")):
+                subgen.call_translator("p")
+            self.assertFalse(subgen.engine_ready("sol"))
+            with patch.object(subgen, "sol_json") as sol:
+                subgen.call_translator("p")
+            sol.assert_not_called()
+        self.assertEqual(api.call_count, 3)
+
+    def test_refine_stays_on_api(self):
+        with patch.object(subgen, "codex_exe", return_value="codex"), \
+                patch.object(subgen, "sol_json") as sol, \
+                patch.object(subgen, "call_openai", return_value={"translations": []}):
+            opts = {"refine": True, "source": "Japanese", "glossary": {}, "preceding": [], "following": []}
+            subgen.translate_batch([{"id": 0, "text": "はい"}], opts, {"left": 1, "failed": 0})
+        sol.assert_not_called()
 
 
 class WatchTest(unittest.TestCase):
