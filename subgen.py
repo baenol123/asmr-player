@@ -677,6 +677,31 @@ def audio_seconds(path):
         return None
 
 
+ASTRA_KEEP_MCP = {"node_repl"}   # Codex 앱은 이 MCP 서버로 오디오를 모델에 붙인다 — 끄면 'MP3 를 처리할 수 없다'고 답한다
+_codex_quiet = {"sig": None, "args": []}
+
+
+def codex_quiet_args():
+    """Astra 호출에서 끌 Codex 설정. config.toml 의 원격 MCP 서버(Notion 등)는 호출마다 로그인을 요구하다 끊기고,
+    그 작업자가 죽으면서 codex.exe 가 비정상 종료(0xC0000409)해 조각이 MAI 로 넘어간 적이 있다.
+    대화용 알림(notify) 훅도 받아쓰기 호출마다 울리지 않게 끈다. 설정 파일이 바뀌면 다시 읽는다."""
+    cfg = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        st = cfg.stat()
+        sig = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    if sig != _codex_quiet["sig"]:
+        try:
+            text = cfg.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        names = dict.fromkeys(re.findall(r"^\s*\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*$", text, re.M))
+        _codex_quiet.update(sig=sig, args=[a for n in names if n not in ASTRA_KEEP_MCP
+                                           for a in ("-c", f"mcp_servers.{n}.enabled=false")])
+    return ["-c", "notify=[]", *_codex_quiet["args"]]
+
+
 def astra_chunk(path, offset, keyterms=()):
     """Codex CLI 로 GPT-6.3 Astra 에게 받아쓰게 한다. 시각은 지시로 받는다(구조화된 시각 기능이 없다).
     거절하거나 JSON 을 주지 않으면 RefusalError, 한도·로그인 문제면 EngineUnavailable."""
@@ -690,22 +715,29 @@ def astra_chunk(path, offset, keyterms=()):
     # 오디오는 -C 폴더 안에 있어야 열린다. 명령은 막되 도구는 막지 않는다 — 막으면 오디오를 못 연다고 답한다
     prompt += "\n\nThe attached file is the audio clip. Do not run shell commands. Answer with the JSON."
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    with tempfile.TemporaryDirectory() as d:
-        last = Path(d) / "last.txt"
-        try:
-            p = subprocess.run([exe, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
-                                "-C", str(Path(path).parent), "-m", ASTRA_MODEL, "-c", 'model_reasoning_effort="low"',
-                                "-i", str(path), "-o", str(last), prompt],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=ASTRA_TIMEOUT, creationflags=flags)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Astra 가 {ASTRA_TIMEOUT // 60}분 안에 끝내지 못했습니다")
-        text = last.read_text(encoding="utf-8", errors="replace") if last.is_file() else ""
-    if not text.strip():
+    for attempt in (1, 2):
+        with tempfile.TemporaryDirectory() as d:
+            last = Path(d) / "last.txt"
+            try:
+                p = subprocess.run([exe, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
+                                    "-C", str(Path(path).parent), "-m", ASTRA_MODEL,
+                                    "-c", 'model_reasoning_effort="low"', *codex_quiet_args(),
+                                    "-i", str(path), "-o", str(last), prompt],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=ASTRA_TIMEOUT, creationflags=flags)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"Astra 가 {ASTRA_TIMEOUT // 60}분 안에 끝내지 못했습니다")
+            text = last.read_text(encoding="utf-8", errors="replace") if last.is_file() else ""
+        if text.strip():
+            break
         err = " ".join(l.strip() for l in (p.stdout + p.stderr).splitlines() if "error" in l.lower())[-300:]
         if re.search(r"usage.?limit|rate.?limit|quota|log ?in|unauthori|401|403|not supported|"
                      r"model_not|accessible_catalog", err, re.I):
             raise EngineUnavailable(err or f"codex 종료 코드 {p.returncode}")
+        if attempt == 1 and p.returncode:
+            # codex.exe 가 답 없이 비정상 종료하면 한 번 더 해 본다 — 곧장 MAI 로 넘기면 그 조각 품질이 떨어진다
+            log(f"Astra 가 답 없이 종료해 다시 시도합니다 (종료 코드 {p.returncode}): {Path(path).name}")
+            continue
         raise RuntimeError(f"Astra 응답이 없습니다 (종료 코드 {p.returncode}): {err}")
     m = re.search(r"\{.*\}", text, re.S)
     try:

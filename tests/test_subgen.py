@@ -116,6 +116,46 @@ class ChunkTest(unittest.TestCase):
         self.assertEqual([start for _, start in chunks], [0, 1])
 
 
+class AstraCallTest(unittest.TestCase):
+    def test_quiet_args_keep_audio_server(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.toml").write_text(
+                '[mcp_servers.node_repl]\ncommand = "x"\n[mcp_servers.node_repl.env]\nA = "1"\n'
+                '[mcp_servers.notion]\nurl = "https://x"\n[mcp_servers.docs-2]\nurl = "https://y"\n', encoding="utf-8")
+            with patch.dict(subgen.os.environ, {"CODEX_HOME": d}):
+                args = subgen.codex_quiet_args()
+        self.assertEqual(args, ["-c", "notify=[]", "-c", "mcp_servers.notion.enabled=false",
+                                "-c", "mcp_servers.docs-2.enabled=false"])
+
+    def test_crash_is_retried_once(self):
+        import subprocess
+        from unittest.mock import patch
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                Path(args[args.index("-o") + 1]).write_text(
+                    '{"lines":[{"start":0,"end":1,"text":"はい"}]}', encoding="utf-8")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 3221226505, "", "ERROR rmcp::transport::worker: worker quit")
+        with tempfile.TemporaryDirectory() as d:
+            clip = Path(d) / "a.mp3"
+            clip.write_bytes(b"x")
+            with patch.object(subgen, "codex_exe", return_value="codex"), \
+                    patch.object(subgen, "audio_seconds", return_value=5), \
+                    patch.object(subgen.subprocess, "run", side_effect=fake_run):
+                blocks = subgen.astra_chunk(clip, 0)
+                self.assertEqual([b["text"] for b in blocks], ["はい"])
+                # 두 번 다 죽으면 MAI 로 넘어가도록 오류를 올린다
+                with patch.object(subgen.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 3221226505, "", "")) as run:
+                    with self.assertRaises(RuntimeError):
+                        subgen.astra_chunk(clip, 0)
+                self.assertEqual(run.call_count, 2)
+
+
 class FlacTest(unittest.TestCase):
     def write_wav(self, path, bits):
         import random
