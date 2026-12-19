@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -192,6 +193,44 @@ class AstraCallTest(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         subgen.astra_chunk(clip, 0)
                 self.assertEqual(run.call_count, 2)
+
+
+class NeonCallTest(unittest.TestCase):
+    def run_neon(self, stdout, rc=0):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            clip = Path(d) / "ch0_001.mp3"
+            clip.write_bytes(b"x")
+            with patch.object(subgen, "agy_exe", return_value="agy"), \
+                    patch.object(subgen, "audio_seconds", return_value=600), \
+                    patch.object(subgen.subprocess, "run",
+                                 return_value=subprocess.CompletedProcess([], rc, stdout, "")) as run:
+                blocks = subgen.neon_chunk(clip, 600, ["シスター"])
+            args, kwargs = run.call_args
+            self.assertEqual(kwargs["cwd"], d)   # @이름 으로 붙이므로 그 폴더에서 실행한다
+            self.assertIn("@ch0_001.mp3", args[0][2])
+            self.assertIn("シスター", args[0][2])
+        return blocks
+
+    def test_lines_are_offset_and_shifted(self):
+        out = json.dumps({"status": "SUCCESS", "response": '```json\n{"lines":[{"start":1.0,"end":2.0,"text":"はい"}]}\n```'})
+        blocks = self.run_neon(out)
+        self.assertEqual([(b["start"], b["end"], b["text"]) for b in blocks],
+                         [(601.0 + subgen.NEON_SHIFT, 602.0 + subgen.NEON_SHIFT, "はい")])
+
+    def test_quota_error_makes_engine_unavailable(self):
+        out = json.dumps({"status": "ERROR", "response": "Weekly limit exhausted. Resets in 3 days."})
+        with self.assertRaises(subgen.EngineUnavailable):
+            self.run_neon(out, rc=1)
+
+    def test_text_refusal_is_refusal_not_unavailable(self):
+        out = json.dumps({"status": "SUCCESS", "response": "I can't transcribe this due to content limits."})
+        with self.assertRaises(subgen.RefusalError):
+            self.run_neon(out)
+
+    def test_default_order_puts_neon_first(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(subgen, "BASE", Path(d)):
+            self.assertEqual(subgen.engine_order(), ["neon", "astra", "mai"])
 
 
 class FlacTest(unittest.TestCase):

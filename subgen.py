@@ -4,11 +4,12 @@
 받아쓰기 → AI 교정 → OpenAI 번역. 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
 업로드·필터·교정·번역 규칙은 자막공장(subtitle-web)의 app.js 와 맞춘다.
 
-받아쓰기 엔진 (받아쓰기엔진.txt 에 쓴 순서대로 쓴다. 없으면 'astra, mai'):
+받아쓰기 엔진 (받아쓰기엔진.txt 에 쓴 순서대로 쓴다. 없으면 'neon, astra, mai'):
+  neon        Gemini 4 Neon. Antigravity CLI(agy, Google 로그인)로 돌려 API 요금이 없다
   astra       GPT-6.3 Astra. Codex 앱(ChatGPT 로그인)으로 돌려 API 요금이 없다
   mai         MAI-Transcribe 2.5 (OpenRouter, openrouter_key.txt). 1시간에 약 $0.1
   elevenlabs  ElevenLabs Scribe (elevenlabs_key.txt)
-Astra 를 쓸 때 MAI 가 있으면 같은 조각을 MAI 로도 받아 대조한다. Astra 가 거절한 조각은 MAI 로 받고,
+Neon·Astra 를 쓸 때 MAI 가 있으면 같은 조각을 MAI 로도 받아 대조한다. 거절한 조각은 다음 엔진으로 받고,
 가린 말(****)이나 통째로 빠뜨린 대사는 MAI 줄로 채운다. 그러면 콘솔과 앱 배너에 알린다.
 
 필요한 파일 (server.py 와 같은 폴더, 재시작 없이 읽는다): openai_key.txt 와 위 엔진 중 하나.
@@ -64,14 +65,25 @@ SOL_TIMEOUT = 900
 ASTRA_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
 ASTRA_TIMEOUT = 1800
 ASTRA_PARALLEL = 2             # Astra 는 10분 조각에 2~3분 걸려 두 조각씩 함께 보낸다
+# Gemini 4 Neon (Antigravity CLI). RJ01439098 87분을 대본과 견줘 Astra 와 글자 정확도가 같고 두 배 빨랐다.
+# 원본 파일을 통째로 주면 시각이 밀렸지만(12-15), 앱처럼 10분·16kHz 모노 mp3 로 주면 밀리지 않는다 — 같은 k5
+# 트랙에서 사람 자막과 시작 차이 중앙 0.2초, 1초 넘는 줄 3%. Astra+MAI 자막보다 0.2~0.3초 이르게 적는데,
+# 사람 자막과는 거의 맞아 따로 늦추지 않는다(NEON_SHIFT). 맞는 줄은 MAI 글자 시각으로 바로잡는다
+NEON_MODEL = os.environ.get("NEON_MODEL", "gemini-4-neon-medium")
+NEON_TIMEOUT = 1500
+NEON_PARALLEL = 2
+NEON_SHIFT = 0.0
+LLM_ENGINES = ("neon", "astra")   # 시각을 짐작해 적는 엔진 — MAI 로 대조·보정한다
 OPENROUTER_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 MAI_MODEL = os.environ.get("MAI_MODEL", "microsoft/mai-transcribe-2.5")
 ENGINE_FILE = "받아쓰기엔진.txt"
-DEFAULT_ENGINES = ("astra", "mai")
-ENGINE_ALIASES = {"astra": "astra", "gpt": "astra", "mai": "mai", "elevenlabs": "elevenlabs",
-                  "scribe": "elevenlabs", "일레븐랩스": "elevenlabs"}
-ENGINE_LABELS = {"astra": f"{ASTRA_MODEL}(Codex)", "mai": "MAI-Transcribe 2.5", "elevenlabs": "ElevenLabs Scribe",
-                 "sol": f"{SOL_MODEL}(Codex)"}
+# ChatGPT 는 교육용 요금제라 휴학하면 끊긴다 — Google 쪽 Neon 을 먼저 쓰고, Astra 는 그동안의 예비로 둔다
+DEFAULT_ENGINES = ("neon", "astra", "mai")
+ENGINE_ALIASES = {"neon": "neon", "gemini": "neon", "네온": "neon", "astra": "astra", "gpt": "astra", "mai": "mai",
+                  "elevenlabs": "elevenlabs", "scribe": "elevenlabs", "일레븐랩스": "elevenlabs"}
+ENGINE_LABELS = {"neon": f"{NEON_MODEL}(agy)", "astra": f"{ASTRA_MODEL}(Codex)", "mai": "MAI-Transcribe 2.5",
+                 "elevenlabs": "ElevenLabs Scribe", "sol": f"{SOL_MODEL}(Codex)"}
+ENGINE_SHORT = {"neon": "Neon", "astra": "Astra", "mai": "MAI", "elevenlabs": "Scribe"}
 ENGINE_COOLDOWN = 3600         # 한도·로그인·잔액 문제로 못 쓴 엔진은 이만큼 건너뛴다
 # codex 오류 중 다시 해도 소용없는 것 (한도·로그인·모델 없음)
 CODEX_UNAVAILABLE = re.compile(r"usage.?limit|rate.?limit|quota|log ?in|unauthori|401|403|not supported|"
@@ -672,6 +684,8 @@ def engine_ready(name):
         return False
     if name in ("astra", "sol"):
         return bool(codex_exe())
+    if name == "neon":
+        return bool(agy_exe())
     if name == "mai":
         return bool(openrouter_key())
     return name == "elevenlabs" and bool(elevenlabs_key())
@@ -684,7 +698,7 @@ def stt_ready(work=None):
 def engine_summary(work=None):
     order = engine_order(work)
     text = " → ".join(ENGINE_LABELS[e] + ("" if engine_ready(e) else "(못 씀)") for e in order)
-    return text + (" (MAI 로 대조)" if order[0] == "astra" and "mai" in order else "")
+    return text + (" (MAI 로 대조)" if order[0] in LLM_ENGINES and "mai" in order else "")
 
 
 def engine_off(name, reason, path=""):
@@ -768,6 +782,11 @@ def astra_chunk(path, offset, keyterms=()):
             log(f"Astra 가 답 없이 종료해 다시 시도합니다 (종료 코드 {p.returncode}): {Path(path).name}")
             continue
         raise RuntimeError(f"Astra 응답이 없습니다 (종료 코드 {p.returncode}): {err}")
+    return llm_lines(text, path, offset)
+
+
+def llm_lines(text, path, offset, shift=0.0):
+    """Astra·Neon 의 {"lines":[{start,end,text}]} 답을 줄 목록으로. JSON 이 아니면 거절로 본다."""
     m = re.search(r"\{.*\}", text, re.S)
     try:
         lines = json.loads(m.group(0))["lines"] if m else None
@@ -779,7 +798,7 @@ def astra_chunk(path, offset, keyterms=()):
     blocks = []
     for x in lines:
         try:
-            s, e, t = float(x["start"]), float(x["end"]), str(x["text"]).strip()
+            s, e, t = float(x["start"]) + shift, float(x["end"]) + shift, str(x["text"]).strip()
         except (KeyError, TypeError, ValueError):
             continue
         if total:   # 조각 길이를 넘는 시각은 지어낸 것이라 조각 안으로 당긴다
@@ -788,6 +807,56 @@ def astra_chunk(path, offset, keyterms=()):
         if t:
             blocks.append({"start": offset + s, "end": offset + max(e, s + 0.1), "text": t, "speaker": None})
     return sorted(blocks, key=lambda b: b["start"])
+
+
+def agy_exe():
+    """Antigravity CLI. 설치 스크립트는 PATH 에 넣지 않아 기본 설치 위치도 찾는다. 못 찾으면 ''."""
+    exe = os.environ.get("AGY_EXE") or shutil.which("agy") or ""
+    if not exe and os.environ.get("LOCALAPPDATA"):
+        p = Path(os.environ["LOCALAPPDATA"]) / "agy" / "bin" / ("agy.exe" if sys.platform == "win32" else "agy")
+        exe = str(p) if p.is_file() else ""
+    return exe
+
+
+# agy 오류 중 다시 해도 소용없는 것 (한도·로그인·모델 없음)
+AGY_UNAVAILABLE = re.compile(r"quota|limit|exhaust|log ?in|sign ?in|unauthori|unauthenti|permission|"
+                             r"not (?:found|available|supported)|unknown model|401|403|429", re.I)
+
+
+def neon_chunk(path, offset, keyterms=()):
+    """Antigravity CLI 로 Gemini 4 Neon 에게 받아쓰게 한다. 오디오는 @이름 으로 붙이고 그 폴더에서 실행한다.
+    Astra 와 같은 지시문을 쓴다. 거절하거나 JSON 을 주지 않으면 RefusalError, 한도·로그인 문제면 EngineUnavailable."""
+    exe = agy_exe()
+    if not exe:
+        raise EngineUnavailable("Antigravity CLI(agy)를 찾지 못했습니다")
+    prompt = ASTRA_PROMPT
+    terms = "、".join(keyterms)[:1500]
+    if terms:
+        prompt += "\n- Names and terms that may appear: " + terms
+    # 헤드리스 모드는 명령 실행을 자동으로 거부한다 — 파일 도구로 읽으라고 일러 둔다
+    prompt += f"\n\nThe audio clip is @{Path(path).name}. Read it with your file tool. Do not run shell commands. Answer with the JSON only."
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        p = subprocess.run([exe, "-p", prompt, "--model", NEON_MODEL, "--output-format", "json",
+                            "--print-timeout", f"{NEON_TIMEOUT // 60}m"],
+                           cwd=str(Path(path).parent), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=NEON_TIMEOUT + 60, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Neon 이 {NEON_TIMEOUT // 60}분 안에 끝내지 못했습니다")
+    try:
+        out = json.loads(p.stdout)
+        text, status = str(out.get("response") or ""), str(out.get("status") or "")
+    except (ValueError, AttributeError):
+        text, status = p.stdout, ""
+    if not re.search(r"\{.*\}", text, re.S):
+        err = (text + " " + p.stderr).strip()[-300:]
+        failed = p.returncode != 0 or bool(status and status != "SUCCESS")
+        # 모델이 글로 거절한 것(성공 응답)은 한도 문제로 보지 않는다 — 거절문에 'limit' 같은 말이 섞여도 엔진을 끄지 않게
+        if failed and AGY_UNAVAILABLE.search(err):
+            raise EngineUnavailable(err or f"agy 종료 코드 {p.returncode}")
+        if failed or not text.strip():
+            raise RuntimeError(f"Neon 응답이 없습니다 (종료 코드 {p.returncode}, {status}): {err}")
+    return llm_lines(text, path, offset, NEON_SHIFT)
 
 
 def sol_json(prompt, schema):
@@ -1277,18 +1346,18 @@ def transcribe_piece(path, offset, order, keyterms, check, notes, where):
         if not engine_ready(eng):
             continue
         try:
-            if eng == "astra":
-                blocks = astra_chunk(path, offset, keyterms)
+            if eng in LLM_ENGINES:
+                blocks = (neon_chunk if eng == "neon" else astra_chunk)(path, offset, keyterms)
                 if check is None:
                     return blocks, eng
                 mai_blocks, mai_words = check
                 if not blocks and len(mai_blocks) >= 3:
-                    notes.append(f"{where}: Astra 가 대사를 하나도 적지 않아 MAI 로 받아썼습니다")
+                    notes.append(f"{where}: {ENGINE_SHORT[eng]} 가 대사를 하나도 적지 않아 MAI 로 받아썼습니다")
                     return mai_blocks, "mai"
                 blocks, _ = snap_times(blocks, mai_words)
                 blocks, filled, masked = fill_gaps(blocks, mai_blocks)
                 if filled or masked:
-                    notes.append(f"{where}: Astra 가 " + ", ".join(filter(None, [
+                    notes.append(f"{where}: {ENGINE_SHORT[eng]} 가 " + ", ".join(filter(None, [
                         f"가린 줄 {masked}개" if masked else "", f"빠뜨린 대사 {filled}줄" if filled else ""]))
                         + " → MAI 로 채움")
                 return blocks, eng
@@ -1300,7 +1369,7 @@ def transcribe_piece(path, offset, order, keyterms, check, notes, where):
             error = FatalApiError(f"{ENGINE_LABELS[eng]}: {e}")
             why = "쓸 수 없어"
         except RefusalError as e:
-            error = RuntimeError(f"Astra 가 받아쓰기를 거절했습니다: {e}")
+            error = RuntimeError(f"{ENGINE_SHORT[eng]} 가 받아쓰기를 거절했습니다: {e}")
             why = f"거절해 ({str(e)[:80]})"
         except (RuntimeError, requests.RequestException) as e:
             error = e
@@ -1327,9 +1396,9 @@ def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
             key = elevenlabs_key()
             chunks = extract_chunks(audio, folder, channel, direct=order[0] == "elevenlabs")
             checks = [None] * len(chunks)
-            if order[0] == "astra" and "mai" in order:
-                # MAI 는 10분 조각을 몇 초 만에 받는다. 먼저 다 받아 두고 Astra 결과와 대조하고, MAI 가 잰 글자
-                # 시각으로 Astra 줄 시각을 바로잡는다
+            if order[0] in LLM_ENGINES and "mai" in order:
+                # MAI 는 10분 조각을 몇 초 만에 받는다. 먼저 다 받아 두고 Neon·Astra 결과와 대조하고, MAI 가 잰 글자
+                # 시각으로 그 줄 시각을 바로잡는다
                 def mai_or_none(c):
                     try:
                         return with_retry(lambda: mai_transcribe(*c))
@@ -1349,7 +1418,7 @@ def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
                 where = f"{audio.name}{side} {offset // 60:.0f}분~"
                 return transcribe_piece(path, offset, order, keyterms, checks[i], notes, where)
 
-            with ThreadPoolExecutor(ASTRA_PARALLEL if order[0] == "astra" else 1) as ex:
+            with ThreadPoolExecutor({"astra": ASTRA_PARALLEL, "neon": NEON_PARALLEL}.get(order[0], 1)) as ex:
                 got = list(ex.map(one, range(len(chunks))))
             blocks = [b for bs, _ in got for b in bs]
             used = Counter(eng for _, eng in got)

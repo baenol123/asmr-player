@@ -1101,6 +1101,6 @@ if __name__ == "__main__":
         print(f"  자막 자동 생성: {subgen.engine_summary()} → 번역 {subgen.translator_label()}")
     else:
         print("  자막 자동 생성: 꺼짐 (openai_key.txt 와 받아쓰기 엔진이 있어야 켜집니다:"
-              " Codex 앱 로그인, openrouter_key.txt, elevenlabs_key.txt 중 하나)")
+              " Antigravity CLI(agy) 로그인, Codex 앱 로그인, openrouter_key.txt, elevenlabs_key.txt 중 하나)")
     subgen.start(WORKS_DIR, scan_work_dir, dir_signature, decode_subtitle)
     app.run(host="0.0.0.0", port=PORT, threaded=True)
