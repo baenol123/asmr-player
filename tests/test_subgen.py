@@ -148,6 +148,56 @@ class SolTranslateTest(unittest.TestCase):
         self.assertEqual(len(seen["file"]), 30000)
 
 
+class OpusTranslateTest(unittest.TestCase):
+    def run_opus(self, out, rc=0):
+        import subprocess
+        seen = {}
+
+        def fake_run(args, **kw):
+            seen.update(args=args, env=kw["env"], input=kw["input"])
+            return subprocess.CompletedProcess(args, rc, json.dumps(out), "")
+        with patch.object(subgen, "claude_exe", return_value="claude"), \
+                patch.dict(subgen.os.environ, {"CLAUDECODE": "1", "ANTHROPIC_API_KEY": "x", "CLAUDE_CONFIG_DIR": "c"}), \
+                patch.object(subgen.subprocess, "run", side_effect=fake_run):
+            try:
+                return subgen.opus_json("PROMPT", {"type": "object"})
+            finally:
+                self.seen = seen
+
+    def test_structured_output_is_used_and_session_vars_are_dropped(self):
+        got = self.run_opus({"is_error": False, "result": "{}", "structured_output": {"translations": [1]}})
+        self.assertEqual(got, {"translations": [1]})
+        args = self.seen["args"]
+        self.assertEqual(args[args.index("--model") + 1], subgen.OPUS_MODEL)
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertEqual(self.seen["input"], "PROMPT")   # 지시문은 표준 입력으로
+        env = self.seen["env"]
+        self.assertNotIn("CLAUDECODE", env)              # 부른 Claude Code 세션에 붙지 않는다
+        self.assertNotIn("ANTHROPIC_API_KEY", env)       # API 요금이 아니라 요금제로
+        self.assertEqual(env.get("CLAUDE_CONFIG_DIR"), "c")
+
+    def test_usage_limit_makes_engine_unavailable(self):
+        with self.assertRaises(subgen.EngineUnavailable):
+            self.run_opus({"is_error": True, "api_error_status": 429, "result": "Claude usage limit reached"})
+
+    def test_text_answer_is_refusal(self):
+        with self.assertRaises(subgen.RefusalError):
+            self.run_opus({"is_error": False, "result": "I can't help with that."})
+
+    def test_default_chain_is_sol_opus_neon(self):
+        self.assertEqual(subgen.TRANSLATORS, ("sol", "opus", "neon"))
+        with patch.object(subgen, "codex_exe", return_value=""), \
+                patch.object(subgen, "claude_exe", return_value="claude"), \
+                patch.object(subgen, "agy_exe", return_value="agy"), \
+                patch.object(subgen, "opus_json", side_effect=RuntimeError("boom")), \
+                patch.object(subgen, "neon_json", return_value={"translations": [2]}) as neon, \
+                patch.object(subgen, "call_openai") as api:
+            self.assertEqual(subgen.translators(), ["opus", "neon"])
+            self.assertEqual(subgen.call_translator("p"), {"translations": [2]})   # Opus 가 못 하면 Neon
+        neon.assert_called_once()
+        api.assert_not_called()
+
+
 class WatchTest(unittest.TestCase):
     def test_empty_audio_is_not_marked_tried(self):
         with tempfile.TemporaryDirectory() as d:

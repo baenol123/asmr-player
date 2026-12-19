@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """서버가 켜져 있는 동안 works 를 감시해 한국어 자막이 없는 트랙의 자막을 자동으로 만든다.
 
-받아쓰기 → AI 교정 → 번역(Sol → Neon → OpenAI API). 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
+받아쓰기 → AI 교정 → 번역(Sol → Opus → Neon → OpenAI API). 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
 업로드·필터·교정·번역 규칙은 자막공장(subtitle-web)의 app.js 와 맞춘다.
 
 받아쓰기 엔진 (받아쓰기엔진.txt 에 쓴 순서대로 쓴다. 없으면 'neon, astra, mai'):
@@ -60,12 +60,15 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna")
 # 일본어 교정·제목 번역은 사용량을 아끼려고 API 그대로 둔다. USE_SOL=0 이면 Sol 을 건너뛴다
 SOL_MODEL = os.environ.get("SOL_MODEL", "gpt-6.2-sol")
 USE_SOL = os.environ.get("USE_SOL", "1") != "0"
-SOL_BATCH_SIZE = 60            # codex·agy 는 부를 때마다 기본 지시문(약 2만 토큰)이 붙어 크게 묶어 보낸다
+SOL_BATCH_SIZE = 60            # CLI 로 부르는 번역은 호출마다 기본 지시문(codex·agy 는 약 2만 토큰)이 붙어 크게 묶는다
 SOL_TIMEOUT = 900
-# 대사 번역 순서. ChatGPT 가 끊기면(교육용 요금제) Neon(agy)이, 그것도 안 되면 API(OPENAI_MODEL)가 번역한다.
-# RJ01439098 3·4트랙을 견주면 Sol ≈ Astra > Neon > Hydrogen > luna. Neon 은 말투가 가장 정확했고 조금 딱딱했다
-TRANSLATORS = tuple(n for n in (x.strip() for x in os.environ.get("TRANSLATORS", "sol,neon").split(","))
-                    if n in ("sol", "neon"))
+# 대사 번역 순서. ChatGPT 가 끊기면(교육용 요금제) Opus(Claude CLI)가, Claude 한도가 차면 Neon(agy)이,
+# 그것도 안 되면 API(OPENAI_MODEL)가 번역한다. RJ01439098 3·4트랙을 견주면 Sol ≈ Opus ≈ Astra > Neon > Hydrogen > luna.
+# Opus 는 말이 가장 자연스럽고 Neon 보다 두 배 빨랐다. Neon 으로 번역하면 받아쓰기와 Gemini 한도를 나눠 쓴다
+TRANSLATORS = tuple(n for n in (x.strip() for x in os.environ.get("TRANSLATORS", "sol,opus,neon").split(","))
+                    if n in ("sol", "opus", "neon"))
+OPUS_MODEL = os.environ.get("OPUS_MODEL", "claude-opus-5-5")
+OPUS_EFFORT = os.environ.get("OPUS_EFFORT", "medium")
 ASTRA_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
 ASTRA_TIMEOUT = 1800
 ASTRA_PARALLEL = 2             # Astra 는 10분 조각에 2~3분 걸려 두 조각씩 함께 보낸다
@@ -86,7 +89,8 @@ DEFAULT_ENGINES = ("neon", "astra", "mai")
 ENGINE_ALIASES = {"neon": "neon", "gemini": "neon", "네온": "neon", "astra": "astra", "gpt": "astra", "mai": "mai",
                   "elevenlabs": "elevenlabs", "scribe": "elevenlabs", "일레븐랩스": "elevenlabs"}
 ENGINE_LABELS = {"neon": f"{NEON_MODEL}(agy)", "astra": f"{ASTRA_MODEL}(Codex)", "mai": "MAI-Transcribe 2.5",
-                 "elevenlabs": "ElevenLabs Scribe", "sol": f"{SOL_MODEL}(Codex)"}
+                 "elevenlabs": "ElevenLabs Scribe", "sol": f"{SOL_MODEL}(Codex)",
+                 "opus": f"{OPUS_MODEL}(Claude CLI)"}
 ENGINE_SHORT = {"neon": "Neon", "astra": "Astra", "mai": "MAI", "elevenlabs": "Scribe"}
 ENGINE_COOLDOWN = 3600         # 한도·로그인·잔액 문제로 못 쓴 엔진은 이만큼 건너뛴다
 # codex 오류 중 다시 해도 소용없는 것 (한도·로그인·모델 없음)
@@ -690,6 +694,8 @@ def engine_ready(name):
         return bool(codex_exe())
     if name == "neon":
         return bool(agy_exe())
+    if name == "opus":
+        return bool(claude_exe())
     if name == "mai":
         return bool(openrouter_key())
     return name == "elevenlabs" and bool(elevenlabs_key())
@@ -892,6 +898,87 @@ def neon_json(prompt, schema):
     raise RefusalError(text.strip()[:200])
 
 
+_claude = {"exe": "", "at": 0.0}
+
+
+def claude_exe():
+    """Claude Code CLI. npm 판 claude.cmd 는 cmd.exe 를 거쳐 따옴표가 깨질 수 있어 그 안의 claude.exe 를 바로 쓴다.
+    npm·WinGet 판이 함께 깔려 있으면 오래된 판은 새 모델을 못 써서(400 'does not support this model')
+    가장 최근에 바뀐 파일을 고른다. 10분마다 다시 찾는다."""
+    if os.environ.get("CLAUDE_EXE"):
+        return os.environ["CLAUDE_EXE"]
+    if time.time() - _claude["at"] < 600:
+        return _claude["exe"]
+    found = []
+    for folder in filter(None, (d.strip().strip('"') for d in os.environ.get("PATH", "").split(os.pathsep))):
+        for name in ("claude.exe", "claude.cmd", "claude"):
+            p = Path(folder) / name
+            if not p.is_file():
+                continue
+            if p.suffix.lower() == ".cmd":
+                p = p.parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+            elif sys.platform == "win32" and p.suffix.lower() != ".exe":
+                continue   # Windows 에서 확장자 없는 claude 는 Git Bash 용 sh 스크립트다
+            if p.is_file():
+                found.append(p)
+    try:
+        exe = str(max(found, key=lambda p: p.stat().st_mtime)) if found else ""
+    except OSError:
+        exe = str(found[0]) if found else ""
+    _claude.update(exe=exe, at=time.time())
+    return exe
+
+
+# claude 오류 중 다시 해도 소용없는 것 (한도·로그인·모델 없음)
+CLAUDE_UNAVAILABLE = re.compile(r"usage limit|limit reached|hit your limit|rate.?limit|quota|credit|log ?in|"
+                                r"authenticat|unauthori|not_found_error|issue with the selected model", re.I)
+OPUS_SYSTEM = ("You translate Japanese subtitle lines into Korean for a private subtitle tool. "
+               "Follow the user's instructions and reply only with JSON that matches the given schema.")
+
+
+def opus_json(prompt, schema):
+    """Claude Code CLI(-p)로 Opus 에게 번역을 맡기고 JSON 답을 받는다. 지시문은 표준 입력으로 보낸다.
+    도구·MCP·설정 파일·세션 저장은 끄고 짧은 시스템 지시문만 준다 (호출마다 붙는 기본 지시문이 약 1천 토큰).
+    Claude 요금제로 돌리도록 API 키 환경 변수는 넘기지 않는다. 한도·로그인 문제면 EngineUnavailable."""
+    exe = claude_exe()
+    if not exe:
+        raise EngineUnavailable("Claude Code CLI 를 찾지 못했습니다")
+    # 이 서버가 Claude Code 안에서 켜졌어도 그 세션에 붙지 않게 CLAUDE* 변수를 뺀다
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("CLAUDE") and k != "CLAUDE_CONFIG_DIR") and k != "ANTHROPIC_API_KEY"}
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            p = subprocess.run([exe, "-p", "--model", OPUS_MODEL, "--effort", OPUS_EFFORT, "--output-format", "json",
+                                "--json-schema", json.dumps(schema), "--tools", "", "--strict-mcp-config",
+                                "--no-session-persistence", "--setting-sources", "", "--system-prompt", OPUS_SYSTEM],
+                               input=prompt, cwd=d, env=env, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=SOL_TIMEOUT, creationflags=flags)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Opus 가 {SOL_TIMEOUT // 60}분 안에 끝내지 못했습니다")
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        out = {}
+    if not isinstance(out, dict):
+        out = {}
+    if isinstance(out.get("structured_output"), dict):
+        return out["structured_output"]
+    text = str(out.get("result") or "")
+    err = (text + " " + str(out.get("api_error_status") or "") + " " + p.stderr).strip()[-300:]
+    if out.get("is_error") or not out:
+        if CLAUDE_UNAVAILABLE.search(err) or out.get("api_error_status") in (401, 403, 429):
+            raise EngineUnavailable(err or f"claude 종료 코드 {p.returncode}")
+        raise RuntimeError(f"Opus 응답이 없습니다 (종료 코드 {p.returncode}): {err}")
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        if m:
+            return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        pass
+    raise RefusalError(text.strip()[:200])
+
+
 def sol_json(prompt, schema):
     """Codex CLI 로 Sol 에게 묻고 JSON 답을 받는다. 지시문은 길어 명령줄 대신 표준 입력으로 보낸다.
     한도·로그인 문제면 EngineUnavailable, JSON 을 주지 않으면 RefusalError."""
@@ -935,11 +1022,12 @@ def translator_label():
 
 
 def call_translator(prompt):
-    """번역 한 묶음. Sol(Codex) → Neon(agy) 순서로 맡기고, 못 쓰거나 이 묶음을 못 하면 다음으로, 끝은 API."""
+    """번역 한 묶음. Sol(Codex) → Opus(Claude CLI) → Neon(agy) 순서로 맡기고, 못 쓰거나 이 묶음을 못 하면
+    다음으로, 끝은 API."""
     names = translators()
     for i, name in enumerate(names):
         try:
-            return (sol_json if name == "sol" else neon_json)(prompt, TRANSLATION_SCHEMA)
+            return {"sol": sol_json, "opus": opus_json, "neon": neon_json}[name](prompt, TRANSLATION_SCHEMA)
         except EngineUnavailable as e:
             engine_off(name, e)
             why = "쓸 수 없어"
@@ -1605,7 +1693,7 @@ def translate_batch(batch, opts, budget, retried=False):
     try:
         refine = opts.get("refine")
         build = build_name_prompt if opts.get("names") else build_refine_prompt if refine else build_prompt
-        # 대사 번역만 Sol·Neon 으로 한다. 교정·제목은 API
+        # 대사 번역만 Sol·Opus·Neon 으로 한다. 교정·제목은 API
         parsed = (call_openai if refine or opts.get("names") else call_translator)(build(batch, opts))
         ids = {b["id"] for b in batch}
         got = {t["id"]: t["translation"].strip() for t in parsed.get("translations") or []
