@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """서버가 켜져 있는 동안 works 를 감시해 한국어 자막이 없는 트랙의 자막을 자동으로 만든다.
 
-받아쓰기 → AI 교정 → OpenAI 번역. 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
+받아쓰기 → AI 교정 → 번역(Sol → Neon → OpenAI API). 결과는 오디오 옆에 '<트랙명>.ja.srt', '<트랙명>.ko.srt' 로 저장한다.
 업로드·필터·교정·번역 규칙은 자막공장(subtitle-web)의 app.js 와 맞춘다.
 
 받아쓰기 엔진 (받아쓰기엔진.txt 에 쓴 순서대로 쓴다. 없으면 'neon, astra, mai'):
@@ -56,12 +56,16 @@ ELEVENLABS_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "scribe_v3")
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna")
-# 번역은 Codex 앱(ChatGPT 요금제)의 Sol 로 한다. 한도·로그인·설치 문제나 실패한 묶음은 OPENAI_MODEL(API)로 넘긴다.
-# 일본어 교정·제목 번역은 Codex 사용량을 아끼려고 API 그대로 둔다. USE_SOL=0 이면 번역도 API 로만 한다
+# 대사 번역은 Codex 앱(ChatGPT 요금제)의 Sol 로 한다. 한도·로그인·설치 문제나 실패한 묶음은 다음 엔진(TRANSLATORS)으로 넘긴다.
+# 일본어 교정·제목 번역은 사용량을 아끼려고 API 그대로 둔다. USE_SOL=0 이면 Sol 을 건너뛴다
 SOL_MODEL = os.environ.get("SOL_MODEL", "gpt-6.2-sol")
 USE_SOL = os.environ.get("USE_SOL", "1") != "0"
-SOL_BATCH_SIZE = 60            # codex 는 부를 때마다 기본 지시문(약 2만 토큰)이 붙어 크게 묶어 보낸다
+SOL_BATCH_SIZE = 60            # codex·agy 는 부를 때마다 기본 지시문(약 2만 토큰)이 붙어 크게 묶어 보낸다
 SOL_TIMEOUT = 900
+# 대사 번역 순서. ChatGPT 가 끊기면(교육용 요금제) Neon(agy)이, 그것도 안 되면 API(OPENAI_MODEL)가 번역한다.
+# RJ01439098 3·4트랙을 견주면 Sol ≈ Astra > Neon > Hydrogen > luna. Neon 은 말투가 가장 정확했고 조금 딱딱했다
+TRANSLATORS = tuple(n for n in (x.strip() for x in os.environ.get("TRANSLATORS", "sol,neon").split(","))
+                    if n in ("sol", "neon"))
 ASTRA_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
 ASTRA_TIMEOUT = 1800
 ASTRA_PARALLEL = 2             # Astra 는 10분 조각에 2~3분 걸려 두 조각씩 함께 보낸다
@@ -835,14 +839,20 @@ def neon_chunk(path, offset, keyterms=()):
         prompt += "\n- Names and terms that may appear: " + terms
     # 헤드리스 모드는 명령 실행을 자동으로 거부한다 — 파일 도구로 읽으라고 일러 둔다
     prompt += f"\n\nThe audio clip is @{Path(path).name}. Read it with your file tool. Do not run shell commands. Answer with the JSON only."
+    return llm_lines(agy_ask(exe, prompt, Path(path).parent, NEON_TIMEOUT), path, offset, NEON_SHIFT)
+
+
+def agy_ask(exe, prompt, cwd, timeout, extra=()):
+    """agy -p 로 Neon 에게 묻고 답 글을 돌려준다. 답에 JSON 이 없을 때 한도·로그인 문제면 EngineUnavailable,
+    실행이 실패했으면 RuntimeError. 모델이 글로 답한 것(거절 등)은 그대로 돌려준다."""
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
-        p = subprocess.run([exe, "-p", prompt, "--model", NEON_MODEL, "--output-format", "json",
-                            "--print-timeout", f"{NEON_TIMEOUT // 60}m"],
-                           cwd=str(Path(path).parent), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=NEON_TIMEOUT + 60, creationflags=flags)
+        p = subprocess.run([exe, "-p", prompt, "--model", NEON_MODEL, "--output-format", "json", *extra,
+                            "--print-timeout", f"{timeout // 60}m"],
+                           cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout + 60, creationflags=flags)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"Neon 이 {NEON_TIMEOUT // 60}분 안에 끝내지 못했습니다")
+        raise RuntimeError(f"Neon 이 {timeout // 60}분 안에 끝내지 못했습니다")
     try:
         out = json.loads(p.stdout)
         text, status = str(out.get("response") or ""), str(out.get("status") or "")
@@ -856,7 +866,30 @@ def neon_chunk(path, offset, keyterms=()):
             raise EngineUnavailable(err or f"agy 종료 코드 {p.returncode}")
         if failed or not text.strip():
             raise RuntimeError(f"Neon 응답이 없습니다 (종료 코드 {p.returncode}, {status}): {err}")
-    return llm_lines(text, path, offset, NEON_SHIFT)
+    return text
+
+
+def neon_json(prompt, schema):
+    """Neon 에게 번역을 맡기고 JSON 답을 받는다. agy 는 표준 입력으로 지시문을 받지 않아 명령줄로 보내는데,
+    Windows 명령줄은 3만 2천 자까지라 아주 긴 지시문(용어집이 클 때)은 파일로 붙여 읽게 한다."""
+    exe = agy_exe()
+    if not exe:
+        raise EngineUnavailable("Antigravity CLI(agy)를 찾지 못했습니다")
+    with tempfile.TemporaryDirectory() as d:
+        shape = Path(d) / "schema.json"
+        shape.write_text(json.dumps(schema), encoding="utf-8")
+        if len(prompt) > 24000:
+            Path(d, "request.txt").write_text(prompt, encoding="utf-8")
+            prompt = ("Read @request.txt with your file tool and do exactly what it asks. "
+                      "Do not run shell commands. Answer with the JSON only.")
+        text = agy_ask(exe, prompt, d, SOL_TIMEOUT, ("--json-schema", str(shape), "--disable-slash-commands"))
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        if m:
+            return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        pass
+    raise RefusalError(text.strip()[:200])
 
 
 def sol_json(prompt, schema):
@@ -892,19 +925,28 @@ def sol_json(prompt, schema):
     raise RefusalError(text.strip()[:200])
 
 
+def translators():
+    """지금 쓸 수 있는 대사 번역 엔진 (TRANSLATORS 순서). 끝에는 늘 API 가 있다."""
+    return [n for n in TRANSLATORS if (n != "sol" or USE_SOL) and engine_ready(n)]
+
+
 def translator_label():
-    return (f"{ENGINE_LABELS['sol']} → {OPENAI_MODEL}" if USE_SOL and engine_ready("sol") else OPENAI_MODEL)
+    return " → ".join([ENGINE_LABELS[n] for n in translators()] + [OPENAI_MODEL])
 
 
 def call_translator(prompt):
-    """번역 한 묶음. Sol(Codex)을 못 쓰거나 이 묶음을 못 하면 API(OPENAI_MODEL)로 한다."""
-    if USE_SOL and engine_ready("sol"):
+    """번역 한 묶음. Sol(Codex) → Neon(agy) 순서로 맡기고, 못 쓰거나 이 묶음을 못 하면 다음으로, 끝은 API."""
+    names = translators()
+    for i, name in enumerate(names):
         try:
-            return sol_json(prompt, TRANSLATION_SCHEMA)
+            return (sol_json if name == "sol" else neon_json)(prompt, TRANSLATION_SCHEMA)
         except EngineUnavailable as e:
-            engine_off("sol", e)
+            engine_off(name, e)
+            why = "쓸 수 없어"
         except (RefusalError, RuntimeError, OSError) as e:
-            log(f"{ENGINE_LABELS['sol']} 가 이 묶음을 번역하지 못해 {OPENAI_MODEL} 로 번역합니다: {str(e)[:120]}")
+            why = f"이 묶음을 번역하지 못해 ({str(e)[:120]})"
+        nxt = next((n for n in names[i + 1:] if engine_ready(n)), None)
+        log(f"{ENGINE_LABELS[name]} 가 {why} {ENGINE_LABELS[nxt] if nxt else OPENAI_MODEL} 로 번역합니다")
     return call_openai(prompt)
 
 
@@ -1563,7 +1605,7 @@ def translate_batch(batch, opts, budget, retried=False):
     try:
         refine = opts.get("refine")
         build = build_name_prompt if opts.get("names") else build_refine_prompt if refine else build_prompt
-        # 대사 번역만 Sol 로 한다. 교정·제목은 API
+        # 대사 번역만 Sol·Neon 으로 한다. 교정·제목은 API
         parsed = (call_openai if refine or opts.get("names") else call_translator)(build(batch, opts))
         ids = {b["id"] for b in batch}
         got = {t["id"]: t["translation"].strip() for t in parsed.get("translations") or []
@@ -1639,7 +1681,7 @@ def translate_rows(rows, work, source_lang):
     corrections = load_pairs(work, "교정치환.txt")
     budget = {"left": SPLIT_BUDGET, "failed": 0}
     done = {}
-    size = SOL_BATCH_SIZE if USE_SOL and engine_ready("sol") else BATCH_SIZE
+    size = SOL_BATCH_SIZE if translators() else BATCH_SIZE
     for offset in range(0, len(items), size):
         batch = items[offset:offset + size]
         last = offset + len(batch)

@@ -69,7 +69,7 @@ class ServerErrorTest(unittest.TestCase):
         try:
             batch = [{"id": i, "text": f"行{i}"} for i in range(20)]
             opts = {"source": "Japanese", "style": "", "glossary": {}, "preceding": [], "following": []}
-            with patch.object(subgen, "USE_SOL", False), self.assertRaises(subgen.ServerBusyError):
+            with patch.object(subgen, "TRANSLATORS", ()), self.assertRaises(subgen.ServerBusyError):
                 subgen.translate_batch(batch, opts, {"left": subgen.SPLIT_BUDGET, "failed": 0})
         finally:
             subgen.requests.post, subgen.time.sleep, subgen.openai_key = saved
@@ -78,8 +78,13 @@ class ServerErrorTest(unittest.TestCase):
 
 class SolTranslateTest(unittest.TestCase):
     def setUp(self):
-        subgen._engine_off.pop("sol", None)
-        self.addCleanup(subgen._engine_off.pop, "sol", None)
+        for name in ("sol", "neon"):
+            subgen._engine_off.pop(name, None)
+            self.addCleanup(subgen._engine_off.pop, name, None)
+        # 이 컴퓨터에 agy 가 깔려 있어도 진짜 Neon 을 부르지 않게 Sol 만 둔다
+        p = patch.object(subgen, "TRANSLATORS", ("sol",))
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_sol_answer_is_used_without_api(self):
         with patch.object(subgen, "codex_exe", return_value="codex"), \
@@ -111,6 +116,36 @@ class SolTranslateTest(unittest.TestCase):
             opts = {"refine": True, "source": "Japanese", "glossary": {}, "preceding": [], "following": []}
             subgen.translate_batch([{"id": 0, "text": "はい"}], opts, {"left": 1, "failed": 0})
         sol.assert_not_called()
+
+    def test_neon_takes_over_when_sol_is_out(self):
+        with patch.object(subgen, "TRANSLATORS", ("sol", "neon")), \
+                patch.object(subgen, "codex_exe", return_value="codex"), \
+                patch.object(subgen, "agy_exe", return_value="agy"), \
+                patch.object(subgen, "notify"), \
+                patch.object(subgen, "sol_json", side_effect=subgen.EngineUnavailable("usage limit")), \
+                patch.object(subgen, "neon_json", return_value={"translations": [1]}) as neon, \
+                patch.object(subgen, "call_openai") as api:
+            self.assertEqual(subgen.call_translator("p"), {"translations": [1]})
+            self.assertEqual(subgen.translators(), ["neon"])   # Sol 은 한 시간 쉰다
+            self.assertIn("agy", subgen.translator_label())
+            neon.side_effect = subgen.RefusalError("no")
+            subgen.call_translator("p")
+        api.assert_called_once()   # Neon 도 못 하면 API
+
+    def test_long_prompt_goes_through_a_file(self):
+        import subprocess
+        seen = {}
+
+        def fake_run(args, **kw):
+            seen["prompt"], seen["cwd"] = args[2], kw["cwd"]
+            seen["file"] = Path(kw["cwd"], "request.txt").read_text(encoding="utf-8")
+            out = json.dumps({"status": "SUCCESS", "response": '{"translations":[]}'})
+            return subprocess.CompletedProcess(args, 0, out, "")
+        with patch.object(subgen, "agy_exe", return_value="agy"), \
+                patch.object(subgen.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(subgen.neon_json("あ" * 30000, {}), {"translations": []})
+        self.assertIn("@request.txt", seen["prompt"])
+        self.assertEqual(len(seen["file"]), 30000)
 
 
 class WatchTest(unittest.TestCase):
