@@ -1340,13 +1340,17 @@ def fix_speakers(blocks, levels):
     return out
 
 
-def dedupe_track(ja_path, audio, write=True):
+def dedupe_track(ja_path, audio, write=True, work=None):
     """이미 만든 좌우 나눔 자막에서 양쪽 채널에 겹쳐 잡힌 같은 말을 하나로 줄이고 화자 표시를 바로잡는다.
     .ko.srt 도 같은 줄을 뺀다. (뺀 줄 수, 화자를 고친 줄 수, 문제). 좌우로 나누지 않은 트랙은 (0, 0, '').
-    srt 에는 채널이 없어 '- ' 가 붙을 때마다 화자가 바뀐 것으로 되살리고, 어느 쪽이 왼쪽인지는 소리 크기로 정한다."""
+    srt 에는 채널이 없어 '- ' 가 붙을 때마다 화자가 바뀐 것으로 되살리고, 어느 쪽이 왼쪽인지는 소리 크기로 정한다.
+    이 앱이 좌우를 나눠 만든 자막(첫 줄부터 '- ' 가 붙음)만 다룬다 — 작품에 든 자막은 '- ' 를 대화 표시로 쓰기도 한다.
+    work 를 주면 그 트랙을 지금도 좌우로 나눠 받아쓸지(stereo_split_on)까지 본다."""
     rows = parse_srt(ja_path.read_text(encoding="utf-8-sig", errors="replace"))
     marks = [bool(re.match(r"^\s*-\s", r["text"])) for r in rows]
-    if sum(marks) < 2:
+    if not marks or not marks[0] or sum(marks) < 2:
+        return 0, 0, ""
+    if work is not None and not stereo_split_on(work, audio)[0]:
         return 0, 0, ""
     levels = channel_levels(audio)
     if levels is None:
@@ -1905,7 +1909,16 @@ def refine_rows(rows, work, source_lang):
                 "preceding": [b["text"] for b in items[max(0, offset - CONTEXT_WINDOW):offset]],
                 "following": [b["text"] for b in items[last:last + CONTEXT_WINDOW]]}
         fixed.update(translate_batch(batch, opts, budget))
-    return [{**r, "text": fixed.get(i) or r["text"]} for i, r in enumerate(rows)], budget["failed"]
+    return [{**r, "text": keep_dash(r["text"], fixed.get(i) or r["text"])} for i, r in enumerate(rows)], budget["failed"]
+
+
+DASH = re.compile(r"^\s*-\s*")
+
+
+def keep_dash(src, out):
+    """줄 앞 '- '(화자가 바뀜)는 원문 그대로 둔다. 교정·번역 모델이 빼거나 붙이면 화자 표시가 어긋난다."""
+    body = DASH.sub("", out, count=1)
+    return f"- {body}" if DASH.match(src) else body
 
 
 def translate_rows(rows, work, source_lang):
@@ -1923,7 +1936,8 @@ def translate_rows(rows, work, source_lang):
                 "preceding": [b["text"] for b in items[max(0, offset - CONTEXT_WINDOW):offset]],
                 "following": [b["text"] for b in items[last:last + CONTEXT_WINDOW]]}
         done.update(translate_batch(batch, opts, budget))
-    out = [{**r, "text": apply_corrections(done[i], corrections) if done.get(i) else f"{MANUAL_MARKER} {r['text']}"}
+    out = [{**r, "text": keep_dash(r["text"], apply_corrections(done[i], corrections)) if done.get(i)
+            else f"{MANUAL_MARKER} {r['text']}"}
            for i, r in enumerate(rows)]
     return out, sum(1 for i in range(len(rows)) if not done.get(i))
 
@@ -2995,13 +3009,13 @@ if __name__ == "__main__":
                           if ja.with_name(ja.name[:-len(".ja.srt")] + ext).is_file()), None)
             if audio is None:
                 continue
-            removed, flipped, problem = dedupe_track(ja, audio, write=False)
+            removed, flipped, problem = dedupe_track(ja, audio, write=False, work=work)
             if (removed or flipped) and not dry:
                 for f in (ja, ja.with_name(ja.name[:-len(".ja.srt")] + ".ko.srt")):
                     if f.is_file():
                         (backup / f.relative_to(work)).parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(f, backup / f.relative_to(work))
-                dedupe_track(ja, audio)
+                dedupe_track(ja, audio, work=work)
             total += removed
             if removed or flipped or problem:
                 print(f"  {ja.relative_to(work)}: 겹친 줄 {removed}개 뺌, 화자 {flipped}줄 고침 {problem}")

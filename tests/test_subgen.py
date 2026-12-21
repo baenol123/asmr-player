@@ -255,6 +255,11 @@ class ChannelMergeTest(unittest.TestCase):
 
 
 class RefinePromptTest(unittest.TestCase):
+    def test_speaker_dash_follows_the_source_line(self):
+        self.assertEqual(subgen.keep_dash("- 最低のチンポです", "最低のチンポです。"), "- 最低のチンポです。")
+        self.assertEqual(subgen.keep_dash("はい", "- 네"), "네")
+        self.assertEqual(subgen.keep_dash("- はい", "-네"), "- 네")
+
     def test_refine_gets_source_terms_only(self):
         opts = {"source": "Japanese", "glossary": {"チンポ": "자지"}, "preceding": [], "following": []}
         prompt = subgen.build_refine_prompt([{"id": 0, "text": "チンポ"}], opts)
