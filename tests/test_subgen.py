@@ -199,7 +199,7 @@ class OpusTranslateTest(unittest.TestCase):
 
 
 class ChannelMergeTest(unittest.TestCase):
-    """좌우를 나눠 받아쓸 때 양쪽에 겹쳐 잡힌 같은 말 (RJ01439098 8번 트랙에서 나온 줄들)."""
+    """좌우를 나눠 받아쓸 때 양쪽에 겹쳐 잡힌 같은 말 (RJ01439098·RJ01601995 에서 나온 줄들)."""
 
     def levels(self, spans):
         import numpy as np
@@ -211,12 +211,32 @@ class ChannelMergeTest(unittest.TestCase):
     def line(self, start, end, text, speaker):
         return {"start": start, "end": end, "text": text, "speaker": speaker}
 
-    def test_leaked_line_heard_wrong_is_merged_into_the_real_one(self):
-        lv = self.levels([(10, 13, 70, 45)])   # 왼쪽에서 말하고 오른쪽엔 새어 든 소리
-        real = self.line(10.0, 13.0, "両方のお耳をねちっこくしゃぶられながら、", 0)
-        leak = self.line(10.1, 13.2, "両方のお耳をべっちょりとしゃぶられながら、", 1)
-        out = subgen.merge_channels([real], [leak], lv)
-        self.assertEqual([b["text"] for b in out], [real["text"]])
+    def test_part_heard_on_the_other_side_folds_into_the_whole_line(self):
+        lv = self.levels([(10, 13, 70, 45)])   # 왼쪽에서 말하고 오른쪽엔 새어 든 소리 — 일부만 잡혔다
+        out = subgen.merge_channels([self.line(10.0, 13.0, "お前はマゾだからここで負けたい。", 0)],
+                                    [self.line(10.1, 11.2, "お前はマゾだから。", 1)], lv)
+        self.assertEqual([b["text"] for b in out], ["お前はマゾだからここで負けたい。"])
+
+    def test_longer_line_is_kept_even_if_quieter(self):
+        lv = self.levels([(10, 13, 45, 70)])
+        out = subgen.merge_channels([self.line(10.0, 13.0, "あなたが抱く感情や劣情、", 0)],
+                                    [self.line(10.0, 12.0, "あなたの抱く、", 1)], lv)
+        self.assertEqual([b["text"] for b in out], ["あなたが抱く感情や劣情、"])
+
+    def test_opposite_whispers_in_step_are_both_kept(self):
+        # 두 사람이 같은 박자로 반대 말을 한다 — 소리로는 샌 소리처럼 보여도 다른 대사다
+        lv = self.levels([(20, 23, 40, 70)])
+        for left, right in [("漏らすな、漏らすな。", "漏らせ、漏らせ。"), ("負けるな。", "負けろ。"),
+                            ("十、漏らすな。", "五、漏らすな。"), ("いいんですよ", "いいのよ")]:
+            out = subgen.merge_channels([self.line(20.0, 21.5, left, 0)], [self.line(20.1, 21.4, right, 1)], lv)
+            self.assertEqual(len(out), 2, left)
+
+    def test_line_heard_wrong_on_the_other_side_stays(self):
+        # 새어 든 쪽이 말을 잘못 들어 다르면 두 줄을 남긴다 — 다른 대사를 빼는 것보다 낫다
+        lv = self.levels([(10, 13, 70, 45)])
+        out = subgen.merge_channels([self.line(10.0, 13.0, "両方のお耳をねちっこくしゃぶられながら、", 0)],
+                                    [self.line(10.1, 13.2, "両方のお耳をべっちょりとしゃぶられながら、", 1)], lv)
+        self.assertEqual(len(out), 2)
 
     def test_centered_voice_with_kana_difference_is_one_line(self):
         lv = self.levels([(5, 7, 60, 60)])
@@ -247,7 +267,7 @@ class ChannelMergeTest(unittest.TestCase):
         # 겹친 같은 말은 하나로, 잇달아 한 같은 말은 그대로
         self.assertEqual([b["text"] for b in out], ["もうとっくにだめになってしまっているのでしょうか。", "はい", "はい"])
 
-    def test_without_levels_only_near_identical_lines_merge(self):
+    def test_without_levels_same_lines_still_merge(self):
         out = subgen.merge_channels([self.line(1.0, 2.0, "最低のちんぽです", 0)],
                                     [self.line(1.0, 2.0, "最低のチンポです", 1),
                                      self.line(4.0, 5.0, "泣き虫なおちんちん", 1)], None)

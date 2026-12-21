@@ -1266,34 +1266,48 @@ def own_channel_db(levels, b):
     return float(left - right if b["speaker"] == 0 else right - left)
 
 
+NUMERALS = re.compile(r"[0-9〇零一二三四五六七八九十百千万]")
+COVER = 0.8   # 뺄 줄의 글자가 남길 줄에 이만큼 들어 있어야 뺀다
+
+
+def _covered(part, whole):
+    """part 의 글자가 whole 안에 차례대로 얼마나 들어 있나 (0~1)."""
+    if not part:
+        return 0.0
+    return sum(m.size for m in SequenceMatcher(None, part, whole, autojunk=False).get_matching_blocks()) / len(part)
+
+
 def _same_line(a, b, levels=None):
-    """양쪽 채널에 잡힌 두 줄이 같은 말인가 — 가운데 목소리를 양쪽이 다 받아썼거나, 반대쪽 소리가 새어 들어와
-    잘못 들은 채로 받아쓴 경우. 새어 든 쪽은 말이 조금 틀리기 쉬워(ねちっこく → べっちょりと) 소리 크기를 보고
-    기준을 정한다. 각자 제 귀에서 크게 들리면 두 사람이 정말 말한 것이라 같은 말을 같이 했을 때만 하나로 본다."""
+    """두 줄 중 하나를 빼도 되는가 — 같은 때에 한쪽 내용이 다른 쪽에 거의 다(80%) 들어 있을 때만.
+    두 사람이 같은 박자로 반대 말을 속삭이는 트랙(漏らせ / 漏らすな, 十、漏らすな / 五、漏らすな)이 있어 소리 크기나
+    좌우 닮음으로는 다른 대사를 가를 수 없다. 다른 대사를 빼느니, 잘못 들은 채 새어 든 줄(ねちっこく / べっちょり)이
+    두 줄로 남는 쪽을 택한다. 숫자가 다르면 다른 말이다."""
     overlap = min(a["end"], b["end"]) - max(a["start"], b["start"])
     shorter = max(0.2, min(a["end"] - a["start"], b["end"] - b["start"]))
-    close = overlap >= 0.5 * shorter or abs(a["start"] - b["start"]) <= 0.6
-    near = close or overlap >= 0.3 * shorter or abs(a["start"] - b["start"]) <= 1.2
-    na, nb = _norm_line(a["text"]), _norm_line(b["text"])
-    if not (near and na and nb):
+    return (overlap >= 0.5 * shorter or abs(a["start"] - b["start"]) <= 0.6) and _same_text(a["text"], b["text"])
+
+
+def _same_text(ta, tb):
+    """한쪽 글자가 다른 쪽에 거의 다 들어 있고 숫자가 같은가."""
+    na, nb = _norm_line(ta), _norm_line(tb)
+    if not (na and nb) or sorted(NUMERALS.findall(na)) != sorted(NUMERALS.findall(nb)):
         return False
-    sim = 1.0 if na == nb else SequenceMatcher(None, na, nb).ratio()
-    da, db = own_channel_db(levels, a), own_channel_db(levels, b)
-    if da is None or db is None:
-        return close and sim >= 0.8
-    if da >= LEAK_DB and db >= LEAK_DB:
-        return close and sim >= 0.9
-    if min(da, db) <= -LEAK_DB:
-        return sim >= 0.5
-    return close and sim >= 0.6
+    return max(_covered(na, nb), _covered(nb, na)) >= COVER
 
 
 def _keep_better(a, b, levels=None):
-    """같은 말인 두 줄 중 남길 것. 한쪽이 제 채널에서 뚜렷이 크면 그쪽(바로 들은 쪽), 아니면 더 온전한(긴) 쪽."""
+    """같은 말인 두 줄 중 남길 것. 한쪽에만 있는 말이 있으면 다른 줄을 다 품은 그 줄을 남긴다.
+    둘이 거의 같으면 제 채널에서 뚜렷이 큰 쪽(바로 들은 쪽), 아니면 더 긴 쪽."""
+    na, nb = _norm_line(a["text"]), _norm_line(b["text"])
+    in_b, in_a = _covered(na, nb), _covered(nb, na)
+    if in_b >= COVER > in_a:
+        return b
+    if in_a >= COVER > in_b:
+        return a
     da, db = own_channel_db(levels, a), own_channel_db(levels, b)
     if da is not None and db is not None and abs(da - db) >= 3:
         return a if da > db else b
-    return b if len(_norm_line(b["text"])) > len(_norm_line(a["text"])) else a
+    return b if len(nb) > len(na) else a
 
 
 def merge_channels(left, right, levels=None):
@@ -1320,11 +1334,8 @@ def drop_self_overlaps(blocks):
         if prev is not None:
             overlap = min(prev["end"], b["end"]) - max(prev["start"], b["start"])
             shorter = max(0.2, min(prev["end"] - prev["start"], b["end"] - b["start"]))
-            na, nb = _norm_line(prev["text"]), _norm_line(b["text"])
-            if (overlap >= 0.3 * shorter and na and nb
-                    and (na == nb or SequenceMatcher(None, na, nb).ratio() >= 0.6)):
-                if len(nb) > len(na):
-                    kept[kept.index(prev)] = b
+            if overlap >= 0.3 * shorter and _same_text(prev["text"], b["text"]):
+                kept[kept.index(prev)] = _keep_better(prev, b)
                 continue
         kept.append(b)
     return kept
