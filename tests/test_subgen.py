@@ -198,6 +198,70 @@ class OpusTranslateTest(unittest.TestCase):
         api.assert_not_called()
 
 
+class ChannelMergeTest(unittest.TestCase):
+    """좌우를 나눠 받아쓸 때 양쪽에 겹쳐 잡힌 같은 말 (RJ01439098 8번 트랙에서 나온 줄들)."""
+
+    def levels(self, spans):
+        import numpy as np
+        lv = np.zeros((20 * 60, 2), np.float32)   # 1분, 0.05초 단위 dB
+        for start, end, left, right in spans:
+            lv[int(start * 20):int(end * 20)] = (left, right)
+        return lv
+
+    def line(self, start, end, text, speaker):
+        return {"start": start, "end": end, "text": text, "speaker": speaker}
+
+    def test_leaked_line_heard_wrong_is_merged_into_the_real_one(self):
+        lv = self.levels([(10, 13, 70, 45)])   # 왼쪽에서 말하고 오른쪽엔 새어 든 소리
+        real = self.line(10.0, 13.0, "両方のお耳をねちっこくしゃぶられながら、", 0)
+        leak = self.line(10.1, 13.2, "両方のお耳をべっちょりとしゃぶられながら、", 1)
+        out = subgen.merge_channels([real], [leak], lv)
+        self.assertEqual([b["text"] for b in out], [real["text"]])
+
+    def test_centered_voice_with_kana_difference_is_one_line(self):
+        lv = self.levels([(5, 7, 60, 60)])
+        out = subgen.merge_channels([self.line(5.0, 6.5, "最低のちんぽです。", 0)],
+                                    [self.line(5.0, 6.6, "最低のチンポです。", 1)], lv)
+        self.assertEqual(len(out), 1)
+
+    def test_two_voices_each_loud_in_own_ear_are_both_kept(self):
+        lv = self.levels([(5.0, 5.5, 70, 40), (5.5, 6.0, 40, 70)])
+        out = subgen.merge_channels([self.line(5.0, 5.5, "右のお耳も舐めてあげますね", 0)],
+                                    [self.line(5.5, 6.0, "左のお耳も舐めちゃうわよ", 1)], lv)
+        self.assertEqual(len(out), 2)
+
+    def test_sequential_replies_in_each_ear_are_kept(self):
+        lv = self.levels([(30, 31, 40, 70), (31.2, 32, 70, 40)])
+        out = subgen.merge_channels([self.line(31.2, 32.0, "はい。", 0)], [self.line(30.0, 31.0, "はい。", 1)], lv)
+        self.assertEqual(len(out), 2)
+
+    def test_unpaired_leak_moves_to_the_loud_side(self):
+        lv = self.levels([(20, 22, 40, 70)])
+        out = subgen.merge_channels([self.line(20.0, 22.0, "知りませんよ", 0)], [], lv)
+        self.assertEqual(out[0]["speaker"], 1)
+
+    def test_same_speaker_overlapping_twice_is_one_line(self):
+        out = subgen.merge_channels([self.line(53.5, 56.7, "もうとっくにだめになってしまっているのでしょうか。", 0),
+                                     self.line(55.2, 58.5, "もうとっくにダメになってしまっているのでしょうか", 0),
+                                     self.line(59.0, 60.0, "はい", 0), self.line(60.1, 61.0, "はい", 0)], [], None)
+        # 겹친 같은 말은 하나로, 잇달아 한 같은 말은 그대로
+        self.assertEqual([b["text"] for b in out], ["もうとっくにだめになってしまっているのでしょうか。", "はい", "はい"])
+
+    def test_without_levels_only_near_identical_lines_merge(self):
+        out = subgen.merge_channels([self.line(1.0, 2.0, "最低のちんぽです", 0)],
+                                    [self.line(1.0, 2.0, "最低のチンポです", 1),
+                                     self.line(4.0, 5.0, "泣き虫なおちんちん", 1)], None)
+        self.assertEqual(len(out), 2)
+
+
+class RefinePromptTest(unittest.TestCase):
+    def test_refine_gets_source_terms_only(self):
+        opts = {"source": "Japanese", "glossary": {"チンポ": "자지"}, "preceding": [], "following": []}
+        prompt = subgen.build_refine_prompt([{"id": 0, "text": "チンポ"}], opts)
+        self.assertIn("- チンポ", prompt)
+        self.assertNotIn("자지", prompt)   # 일본어 교정에 번역어를 주면 일본어 줄에 한국어를 써 넣는다
+
+
 class WatchTest(unittest.TestCase):
     def test_empty_audio_is_not_marked_tried(self):
         with tempfile.TemporaryDirectory() as d:

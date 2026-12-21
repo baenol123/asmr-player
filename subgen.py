@@ -1214,32 +1214,177 @@ def stereo_split_on(work, audio=None):
     return ratio >= OVERLAP_SPLIT, f"두 목소리 겹침 {ratio:.1%}"
 
 
+KATAKANA = {c: c - 0x60 for c in range(ord("ァ"), ord("ヶ") + 1)}
+
+
 def _norm_line(text):
-    return re.sub(r"[\s、。，,.!?！？…・ー〜~「」『』()（）-]", "", unicodedata.normalize("NFKC", text))
+    """양쪽 채널 줄을 견줄 때 쓰는 글자만. 가타카나는 히라가나로 (ちんぽ·チンポ 를 같게)."""
+    t = re.sub(r"[\s、。，,.!?！？…・ー〜~「」『』()（）-]", "", unicodedata.normalize("NFKC", text))
+    return t.translate(KATAKANA)
 
 
-def _same_line(a, b):
-    """양쪽 채널에 같은 대사가 잡힌 것인지 — 둘이 같이 말했거나 반대쪽 소리가 새어 들어온 경우."""
+LEVEL_FPS = 20          # 채널 크기는 0.05초 단위로 잰다
+LEAK_DB = 6             # 줄 구간에서 제 채널이 반대쪽보다 이만큼 작으면 반대쪽 소리가 샌 것
+
+
+def channel_levels(audio):
+    """좌우 채널 소리 크기(dB)를 0.05초마다 잰 (n, 2) 배열. 재지 못하면 None. 1분씩 읽어 메모리를 적게 쓴다.
+    좌우가 닮았는지(상관)는 쓰지 않는다 — 귀 핥기 구간은 한쪽엔 말, 다른 쪽엔 핥는 소리라 한 사람 말이어도 닮지 않았다."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not HAS_NUMPY:
+        return None
+    win = 8000 // LEVEL_FPS
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    proc = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-i", str(audio), "-vn", "-ac", "2", "-ar", "8000",
+                             "-f", "s16le", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+    parts = []
+    try:
+        while True:
+            buf = proc.stdout.read(win * 4 * LEVEL_FPS * 60)
+            usable = len(buf) // (win * 4) * (win * 4)
+            if not usable:
+                break
+            x = np.frombuffer(buf[:usable], np.int16).astype(np.float32).reshape(-1, win, 2)
+            parts.append((20 * np.log10(np.sqrt((x ** 2).mean(1)) + 1)).astype(np.float32))
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    return np.concatenate(parts) if parts else None
+
+
+def own_channel_db(levels, b):
+    """줄 구간에서 그 줄 화자의 채널이 반대쪽보다 몇 dB 큰가 (화자 0 = 왼쪽). 잴 수 없으면 None.
+    숨소리·쉼 구간에 끌려가지 않게 말소리가 든 위쪽 절반 창만 본다."""
+    if levels is None or b.get("speaker") not in (0, 1):
+        return None
+    a = max(int(b["start"] * LEVEL_FPS), 0)
+    seg = levels[a:max(int(b["end"] * LEVEL_FPS), a + 1)]
+    if not len(seg):
+        return None
+    top = seg[np.argsort(seg[:, :2].max(1))[-max(1, len(seg) // 2):]]
+    left, right = top[:, 0].mean(), top[:, 1].mean()
+    return float(left - right if b["speaker"] == 0 else right - left)
+
+
+def _same_line(a, b, levels=None):
+    """양쪽 채널에 잡힌 두 줄이 같은 말인가 — 가운데 목소리를 양쪽이 다 받아썼거나, 반대쪽 소리가 새어 들어와
+    잘못 들은 채로 받아쓴 경우. 새어 든 쪽은 말이 조금 틀리기 쉬워(ねちっこく → べっちょりと) 소리 크기를 보고
+    기준을 정한다. 각자 제 귀에서 크게 들리면 두 사람이 정말 말한 것이라 같은 말을 같이 했을 때만 하나로 본다."""
     overlap = min(a["end"], b["end"]) - max(a["start"], b["start"])
     shorter = max(0.2, min(a["end"] - a["start"], b["end"] - b["start"]))
-    if overlap < 0.5 * shorter and abs(a["start"] - b["start"]) > 0.6:
-        return False
+    close = overlap >= 0.5 * shorter or abs(a["start"] - b["start"]) <= 0.6
+    near = close or overlap >= 0.3 * shorter or abs(a["start"] - b["start"]) <= 1.2
     na, nb = _norm_line(a["text"]), _norm_line(b["text"])
-    return bool(na and nb) and (na == nb or SequenceMatcher(None, na, nb).ratio() >= 0.8)
+    if not (near and na and nb):
+        return False
+    sim = 1.0 if na == nb else SequenceMatcher(None, na, nb).ratio()
+    da, db = own_channel_db(levels, a), own_channel_db(levels, b)
+    if da is None or db is None:
+        return close and sim >= 0.8
+    if da >= LEAK_DB and db >= LEAK_DB:
+        return close and sim >= 0.9
+    if min(da, db) <= -LEAK_DB:
+        return sim >= 0.5
+    return close and sim >= 0.6
 
 
-def merge_channels(left, right):
-    """왼쪽·오른쪽 받아쓰기를 시간순으로 합친다. 양쪽에 같은 대사가 있으면 더 온전한(긴) 쪽만 남긴다."""
+def _keep_better(a, b, levels=None):
+    """같은 말인 두 줄 중 남길 것. 한쪽이 제 채널에서 뚜렷이 크면 그쪽(바로 들은 쪽), 아니면 더 온전한(긴) 쪽."""
+    da, db = own_channel_db(levels, a), own_channel_db(levels, b)
+    if da is not None and db is not None and abs(da - db) >= 3:
+        return a if da > db else b
+    return b if len(_norm_line(b["text"])) > len(_norm_line(a["text"])) else a
+
+
+def merge_channels(left, right, levels=None):
+    """왼쪽·오른쪽 받아쓰기를 시간순으로 합친다. 양쪽에 같은 말이 있으면 하나만 남긴다.
+    levels 는 channel_levels() — 있으면 소리 크기로 샌 소리와 두 사람의 말을 가른다."""
     kept = []
     for b in sorted(left + right, key=lambda b: b["start"]):
         dup = next((i for i in range(len(kept) - 1, -1, -1)
                     if kept[i]["start"] > b["start"] - 15 and kept[i]["speaker"] != b["speaker"]
-                    and _same_line(kept[i], b)), None)
+                    and _same_line(kept[i], b, levels)), None)
         if dup is None:
             kept.append(b)
-        elif len(_norm_line(b["text"])) > len(_norm_line(kept[dup]["text"])):
-            kept[dup] = b
-    return sorted(kept, key=lambda b: b["start"])
+        else:
+            kept[dup] = _keep_better(kept[dup], b, levels)
+    return drop_self_overlaps(sorted(fix_speakers(kept, levels), key=lambda b: b["start"]))
+
+
+def drop_self_overlaps(blocks):
+    """한 화자가 같은 때에 비슷한 말을 두 번 한 것으로 적힌 줄 — 한 사람은 두 말을 겹쳐 할 수 없으니 받아쓰기가
+    같은 말을 두 번 적은 것이다 (빠뜨린 대사를 MAI 로 채울 때 시각이 어긋나 다시 들어가는 등). 더 온전한 쪽만 남긴다."""
+    kept = []
+    for b in blocks:
+        prev = next((k for k in reversed(kept) if k["speaker"] == b["speaker"]), None)
+        if prev is not None:
+            overlap = min(prev["end"], b["end"]) - max(prev["start"], b["start"])
+            shorter = max(0.2, min(prev["end"] - prev["start"], b["end"] - b["start"]))
+            na, nb = _norm_line(prev["text"]), _norm_line(b["text"])
+            if (overlap >= 0.3 * shorter and na and nb
+                    and (na == nb or SequenceMatcher(None, na, nb).ratio() >= 0.6)):
+                if len(nb) > len(na):
+                    kept[kept.index(prev)] = b
+                continue
+        kept.append(b)
+    return kept
+
+
+def fix_speakers(blocks, levels):
+    """짝이 없어 남은 샌 소리 — 제 채널보다 반대쪽에서 뚜렷이(12dB 넘게) 크게 들리는 줄은 반대쪽 화자로 돌린다.
+    반대쪽 받아쓰기가 그 말을 놓친 경우라 줄은 살리고 '- ' 화자 표시만 바로잡는다."""
+    out = []
+    for b in blocks:
+        d = own_channel_db(levels, b)
+        out.append({**b, "speaker": 1 - b["speaker"]} if d is not None and d <= -2 * LEAK_DB else b)
+    return out
+
+
+def dedupe_track(ja_path, audio, write=True):
+    """이미 만든 좌우 나눔 자막에서 양쪽 채널에 겹쳐 잡힌 같은 말을 하나로 줄이고 화자 표시를 바로잡는다.
+    .ko.srt 도 같은 줄을 뺀다. (뺀 줄 수, 화자를 고친 줄 수, 문제). 좌우로 나누지 않은 트랙은 (0, 0, '').
+    srt 에는 채널이 없어 '- ' 가 붙을 때마다 화자가 바뀐 것으로 되살리고, 어느 쪽이 왼쪽인지는 소리 크기로 정한다."""
+    rows = parse_srt(ja_path.read_text(encoding="utf-8-sig", errors="replace"))
+    marks = [bool(re.match(r"^\s*-\s", r["text"])) for r in rows]
+    if sum(marks) < 2:
+        return 0, 0, ""
+    levels = channel_levels(audio)
+    if levels is None:
+        return 0, 0, "소리 크기를 잴 수 없음 (ffmpeg·numpy)"
+    blocks, who = [], 1
+    for i, (r, m) in enumerate(zip(rows, marks)):
+        who = 1 - who if m else who
+        blocks.append({"start": r["start"], "end": r["end"], "text": re.sub(r"^\s*-\s*", "", r["text"]),
+                       "speaker": who, "i": i})
+    if sum(own_channel_db(levels, b) or 0 for b in blocks) < 0:   # 화자 0 이 왼쪽이 되도록
+        blocks = [{**b, "speaker": 1 - b["speaker"]} for b in blocks]
+    chants = [b for b in blocks if is_chant(b["text"])]
+    talk = [b for b in blocks if not is_chant(b["text"])]
+    kept = merge_channels([b for b in talk if b["speaker"] == 0], [b for b in talk if b["speaker"] == 1], levels)
+    removed = len(talk) - len(kept)
+    flipped = sum(b["speaker"] != blocks[b["i"]]["speaker"] for b in kept)
+    if not (removed or flipped):
+        return 0, 0, ""
+    merged = sorted(kept + chants, key=lambda b: (b["start"], b["i"]))
+    new_rows = blocks_to_rows(merged)
+    ko_path = ja_path.with_name(ja_path.name[:-len(".ja.srt")] + ".ko.srt")
+    ko_rows, problem = None, ""
+    if ko_path.is_file():
+        ko = parse_srt(ko_path.read_text(encoding="utf-8-sig", errors="replace"))
+        # 번역할 때 구호 줄을 뺐으면 ko 는 대사 줄과, 아니면 모든 줄과 한 줄씩 맞는다
+        base = talk if len(ko) == len(talk) else blocks if len(ko) == len(blocks) else None
+        if base is None or any(abs(k["start"] - b["start"]) > 0.05 for k, b in zip(ko, base)):
+            problem = f"{ko_path.name} 이 일본어 자막과 줄이 맞지 않아 건드리지 않음"
+        else:
+            at = {b["i"]: k for b, k in zip(base, ko)}
+            ko_rows = [{**at[b["i"]], "text": ("- " if r["text"].startswith("- ") else "")
+                        + re.sub(r"^\s*-\s*", "", at[b["i"]]["text"])}
+                       for b, r in zip(merged, new_rows) if b["i"] in at]
+    if write:
+        write_srt(ja_path, new_rows)
+        if ko_rows is not None:
+            write_srt(ko_path, ko_rows)
+    return removed, flipped, problem
 
 
 def _bare(text):
@@ -1562,7 +1707,7 @@ def transcribe(audio, keyterms=(), stereo=False, work=None, notes=None):
         if stereo and channel_count(audio) >= 2:
             sides = [[{**b, "speaker": ch} for b in filter_hallucinations(drop_vocal_noise(run(ch), audio.name))]
                      for ch in (0, 1)]
-            return blocks_to_rows(tidy_timing(merge_channels(*sides)))
+            return blocks_to_rows(tidy_timing(merge_channels(*sides, channel_levels(audio))))
         return blocks_to_rows(tidy_timing(filter_hallucinations(drop_vocal_noise(run(None), audio.name))))
 
 
@@ -1604,7 +1749,8 @@ def build_prompt(items, opts):
 
 
 def build_refine_prompt(items, opts):
-    glossary = "\n".join(f"- {k} -> {v}" for k, v in opts["glossary"].items())
+    # 교정은 원문 언어로만 한다 — 번역어(チンポ -> 자지)까지 주면 일본어 줄에 한국어를 써 넣는다
+    glossary = "\n".join(f"- {k}" for k in opts["glossary"])
     context = "\n\n".join(filter(None, [
         "Previous context, do not correct:\n" + "\n".join(f"P{i}: {t}" for i, t in enumerate(opts["preceding"], 1))
         if opts["preceding"] else "",
@@ -1628,7 +1774,7 @@ def build_refine_prompt(items, opts):
         "- Do not merge or split lines.",
     ]
     if glossary:
-        lines.append("- Known names/terms (use these spellings):\n" + glossary)
+        lines.append(f"- Known names/terms as written in {opts['source']} (use these spellings):\n" + glossary)
     if context:
         lines.append("\n" + context)
     lines += ["", "Input lines as JSON:", json.dumps(items, ensure_ascii=False)]
@@ -2835,6 +2981,32 @@ if __name__ == "__main__":
             print("이름 번역을 다시 시도하도록 표시했습니다. 서버를 다시 켜면 2분쯤 뒤에 시도합니다.")
         else:
             print("기록에 없는 작품입니다. 아직 확인 전이면 서버가 알아서 시도합니다.")
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "dedupe":
+        from server import WORKS_DIR, AUDIO_EXTS
+        dry = sys.argv[3:] == ["--dry"]
+        folders = [d for d in WORKS_DIR.iterdir() if d.is_dir() and sys.argv[2] in d.name]
+        if len(folders) != 1:
+            sys.exit(f"작품 폴더를 하나로 정하지 못했습니다: {[d.name for d in folders]}")
+        work = folders[0]
+        backup = BASE / "cache" / "subtitle_backup" / f"{work.name}-dedupe-{time.strftime('%Y%m%d-%H%M%S')}"
+        total = 0
+        for ja in sorted(work.rglob("*.ja.srt")):
+            audio = next((ja.with_name(ja.name[:-len(".ja.srt")] + ext) for ext in AUDIO_EXTS
+                          if ja.with_name(ja.name[:-len(".ja.srt")] + ext).is_file()), None)
+            if audio is None:
+                continue
+            removed, flipped, problem = dedupe_track(ja, audio, write=False)
+            if (removed or flipped) and not dry:
+                for f in (ja, ja.with_name(ja.name[:-len(".ja.srt")] + ".ko.srt")):
+                    if f.is_file():
+                        (backup / f.relative_to(work)).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(f, backup / f.relative_to(work))
+                dedupe_track(ja, audio)
+            total += removed
+            if removed or flipped or problem:
+                print(f"  {ja.relative_to(work)}: 겹친 줄 {removed}개 뺌, 화자 {flipped}줄 고침 {problem}")
+        print(f"{'(미리 보기) ' if dry else ''}모두 {total}줄" + ("" if dry or not total else f" — 원본: {backup}"))
     else:
         sys.exit("사용법:\n  python subgen.py undo RJ01234567    이름 번역 되돌리기\n"
-                 "  python subgen.py retry RJ01234567   이름 번역 다시 시도")
+                 "  python subgen.py retry RJ01234567   이름 번역 다시 시도\n"
+                 "  python subgen.py dedupe RJ01234567 [--dry]   좌우 채널에 겹쳐 잡힌 같은 대사를 하나로")
