@@ -1743,7 +1743,8 @@ function parseSrt(text) {
       // 끼어 있는 변형 SRT는 큐를 유지한 채 계속 읽는다.
       if (cur && cur.txt.length) flush();
     } else if (cur) {
-      cur.txt.push(line.replace(/<[^>]+>/g, ""));
+      // 줄 앞 '- '(화자가 바뀜 표시)는 화면에 보이지 않게 뺀다 — 파일에는 남는다 ('--', '-5' 같은 건 그대로)
+      cur.txt.push(line.replace(/<[^>]+>/g, "").replace(/^-(?![-\d])\s*/, ""));
     }
     // cur가 없을 때의 줄(WEBVTT 헤더, NOTE, 인덱스 번호 등)은 무시
   }
